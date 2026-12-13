@@ -53,14 +53,6 @@ object ObbMerger {
             "Mod files conflict with OBB file/folder structure: ${structuralConflicts.take(8).joinToString()}"
         }
 
-        private fun hasPathParent(path: String, candidates: Set<String>): Boolean {
-            var separator = path.indexOf('/')
-            while (separator >= 0) {
-                if (path.substring(0, separator) in candidates) return true
-                separator = path.indexOf('/', separator + 1)
-            }
-            return false
-        }
         val all = main.paths + patch.paths
         val additions = mods.map { it.path }.filterNot(all::contains)
         return ArchivePreview(
@@ -235,4 +227,13 @@ object ObbMerger {
         } catch (_: Exception) {
             null
         }
+
+    private fun hasPathParent(path: String, candidates: Set<String>): Boolean {
+        var separator = path.indexOf('/')
+        while (separator >= 0) {
+            if (path.substring(0, separator) in candidates) return true
+            separator = path.indexOf('/', separator + 1)
+        }
+        return false
+    }
 }
