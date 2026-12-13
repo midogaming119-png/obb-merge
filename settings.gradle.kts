@@ -3,5 +3,5 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories { google(); mavenCentral() }
 }
-rootProject.name = "GTA_OBB_Merger"
+rootProject.name = "GTA-SA-Mod-Manager"
 include(":app")
