@@ -828,6 +828,20 @@ private fun ObbPage(
                 Text("${tr(arabic, "استبدالات main", "main replacements")}: ${value.replaceMain}")
                 Text("${tr(arabic, "استبدالات patch", "patch replacements")}: ${value.replacePatch}")
                 Text("${tr(arabic, "إضافات", "Additions")}: ${value.additions} → $newFilesTarget.obb")
+                Text(
+                    "${tr(arabic, "مجلد إخراج الملفات الجديدة", "Output folder for generated files")}: " +
+                        selectionLabel(arabic, output),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Button(onClick = onMerge, enabled = output != null, modifier = Modifier.fillMaxWidth()) {
+                    Text(tr(arabic, "متابعة وإنشاء ملفات OBB", "Continue and build OBB files"))
+                }
+                if (output == null) {
+                    Text(
+                        tr(arabic, "اختر مجلد الإخراج أعلاه للمتابعة.", "Select an output folder above to continue."),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (value.excludedFiles.isNotEmpty()) {
                     Text(tr(arabic, "لن تدخل هذه الملفات إلى OBB (مسار تثبيت مختلف):", "Excluded from OBB (use their detected install route):"),
                         fontWeight = FontWeight.Bold)
@@ -851,7 +865,6 @@ private fun ObbPage(
                 }
             }
         }
-        Button(onClick = onMerge, modifier = Modifier.fillMaxWidth()) { Text(tr(arabic, "إنشاء ملفات OBB الجديدة", "Build new OBB files")) }
     }
 }
 
