@@ -1,8 +1,12 @@
 package com.mido.gtasa.modmanager
 
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PathAndHandlerTest {
@@ -24,5 +28,78 @@ class PathAndHandlerTest {
         assertEquals("CLEO scripts", ModHandlerRegistry.describe("csa"))
         assertEquals("IMG archives", ModHandlerRegistry.describe("img"))
         assertNull(ModHandlerRegistry.handler("mystery"))
+    }
+
+    @Test
+    fun detectsInstallRoutesFromFilesAndPackagePaths() {
+        assertEquals(
+            FileInstallKind.CLEO,
+            ModDetector.classifyFile(ModFile("cleo/scripts/traffic.csa")),
+        )
+        assertEquals(
+            FileInstallKind.OBB_ASSET,
+            ModDetector.classifyFile(ModFile("models/vehicles/car.dff")),
+        )
+        assertEquals(
+            FileInstallKind.MOD_LOADER,
+            ModDetector.classifyFile(ModFile("modloader/cars/car.dff")),
+        )
+        assertEquals(
+            InstallMethod.MIXED,
+            ModDetector.detectMethod(listOf(ModFile("cleo/traffic.csa"), ModFile("models/car.dff"))),
+        )
+    }
+
+    @Test
+    fun appliesExplicitRenamesWithoutChangingArchiveSourcePath() {
+        val source = ModFile("models/old.dff")
+        val renamed = applyRenameRules(listOf(source), parseRenameRules("models/old.dff -> models/new.dff")).single()
+
+        assertEquals("models/new.dff", renamed.path)
+        assertEquals("models/old.dff", renamed.sourcePath)
+    }
+
+    @Test
+    fun rejectsRenameCollisionsAndUnsafeDestinations() {
+        assertThrows(IllegalArgumentException::class.java) {
+            parseRenameRules("models/a.dff -> models/x.dff\nmodels/b.dff -> models/x.dff")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parseRenameRules("models/a.dff -> ../outside.dff")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            applyRenameRules(
+                listOf(ModFile("folder"), ModFile("folder/file.txd")),
+                emptyList(),
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            applyRenameRules(
+                listOf(ModFile("models/a.dff")),
+                parseRenameRules("models/missing.dff -> models/new.dff"),
+            )
+        }
+    }
+
+    @Test
+    fun streamsContentAndReportsCopiedBytes() {
+        val source = ByteArray(BUFFER_SIZE + 17) { (it % 251).toByte() }
+        val output = ByteArrayOutputStream()
+        var callbacks = 0L
+        var checkpoints = 0
+        val progress = object : OperationProgress {
+            override fun checkpoint() {
+                checkpoints++
+            }
+
+            override fun update(stage: String, percent: Int, detail: String) = Unit
+        }
+
+        val copied = copyWithProgress(ByteArrayInputStream(source), output, progress) { callbacks += it }
+
+        assertEquals(source.size.toLong(), copied)
+        assertEquals(copied, callbacks)
+        assertArrayEquals(source, output.toByteArray())
+        assertTrue(checkpoints > 0)
     }
 }

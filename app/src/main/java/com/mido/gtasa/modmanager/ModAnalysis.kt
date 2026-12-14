@@ -5,7 +5,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import java.io.FilterInputStream
 import java.io.InputStream
+import java.io.File
 import java.util.Locale
 import java.util.zip.ZipInputStream
 
@@ -16,11 +18,23 @@ data class ModFile(
     val uri: Uri? = null,
     val archiveUri: Uri? = null,
     val size: Long = 0L,
+    val sourcePath: String = path,
+    val localFile: File? = null,
 ) {
-    fun copyTo(context: Context, output: java.io.OutputStream) {
+    fun copyTo(
+        context: Context,
+        output: java.io.OutputStream,
+        progress: OperationProgress = NoOperationProgress,
+        onBytes: (Long) -> Unit = {},
+    ) {
         if (uri != null) {
-            context.contentResolver.openInputStream(uri)?.use { it.copyTo(output, BUFFER_SIZE) }
+            context.contentResolver.openInputStream(uri)?.use { copyWithProgress(it, output, progress, onBytes) }
                 ?: error("Cannot open $path")
+            return
+        }
+        localFile?.let { file ->
+            require(file.isFile) { "Cached mod file is missing: $path" }
+            file.inputStream().use { copyWithProgress(it, output, progress, onBytes) }
             return
         }
         val archive = archiveUri ?: error("Missing source for $path")
@@ -28,22 +42,27 @@ data class ModFile(
             ?: error("Cannot open mod archive")
         ZipInputStream(input).use { zip ->
             while (true) {
+                progress.checkpoint()
                 val entry = zip.nextEntry ?: break
                 val normalized = safeRelativePath(entry.name.trimEnd('/'))
-                if (!entry.isDirectory && normalized == path) {
-                    zip.copyTo(output, BUFFER_SIZE)
-                    while (zip.read() != -1) Unit
+                if (!entry.isDirectory && normalized == sourcePath) {
+                    copyWithProgress(zip, output, progress, onBytes)
                     return
                 }
+                copyWithProgress(zip, DiscardOutputStream, progress)
                 zip.closeEntry()
             }
         }
         error("Archive entry disappeared: $path")
     }
 
-    fun open(context: Context): InputStream {
+    fun open(context: Context, progress: OperationProgress = NoOperationProgress): InputStream {
         if (uri != null) {
             return context.contentResolver.openInputStream(uri) ?: error("Cannot open $path")
+        }
+        localFile?.let {
+            require(it.isFile) { "Cached mod file is missing: $path" }
+            return it.inputStream()
         }
         val archive = archiveUri ?: error("Missing source for $path")
         val input = context.contentResolver.openInputStream(archive)
@@ -51,8 +70,10 @@ data class ModFile(
         val zip = ZipInputStream(input)
         try {
             while (true) {
+                progress.checkpoint()
                 val entry = zip.nextEntry ?: break
-                if (!entry.isDirectory && safeRelativePath(entry.name.trimEnd('/')) == path) return zip
+                if (!entry.isDirectory && safeRelativePath(entry.name.trimEnd('/')) == sourcePath) return zip
+                copyWithProgress(zip, DiscardOutputStream, progress)
                 zip.closeEntry()
             }
         } catch (error: Exception) {
@@ -75,6 +96,8 @@ data class CompatibilityReport(
     val findings: List<Finding>,
     val detectedMethods: Map<String, Int>,
     val totalBytes: Long,
+    val installMethod: InstallMethod = InstallMethod.UNKNOWN,
+    val architectureEvidence: List<String> = emptyList(),
 )
 
 object ModAnalyzer {
@@ -83,12 +106,19 @@ object ModAnalyzer {
         "adf", "anm", "csa", "cs", "lua", "asi", "cleo", "dll", "ini", "cfg", "xml", "txt",
         "json", "png", "jpg", "jpeg", "bmp", "fxp", "fxt", "so", "zip",
     )
-    fun analyze(context: Context, source: ModSource, installedPaths: Set<String> = emptySet()): CompatibilityReport {
+    fun analyze(
+        context: Context,
+        source: ModSource,
+        installedPaths: Set<String> = emptySet(),
+        progress: OperationProgress = NoOperationProgress,
+    ): CompatibilityReport {
         val findings = mutableListOf<Finding>()
         val files = try {
-            if (source.isTree) listTree(context.contentResolver, source.uri)
-            else listArchive(context.contentResolver, source.uri)
+            progress.update("Discovering mod files", 0)
+            if (source.isTree) listTree(context.contentResolver, source.uri, progress)
+            else listArchive(context.contentResolver, source.uri, progress)
         } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
             val name = sourceName(context, source)
             return CompatibilityReport(
                 name,
@@ -133,7 +163,7 @@ object ModAnalyzer {
             it.path.substringAfterLast('/').lowercase(Locale.ROOT) in
                 setOf("readme.txt", "readme.md", "install.txt", "mod.ini", "manifest.json")
         }
-        val metadata = textHints.take(4).joinToString(" ") { readSmallText(context, it) }.lowercase(Locale.ROOT)
+        val metadata = textHints.take(4).joinToString(" ") { readSmallText(context, it, progress) }.lowercase(Locale.ROOT)
         listOf("aml" to "AML", "cleo" to "CLEO", "mod loader" to "Mod Loader").forEach { (needle, name) ->
             if (needle in metadata) findings += Finding(FindingLevel.POTENTIAL, "Metadata mentions a $name dependency; verify it is installed.")
         }
@@ -170,6 +200,8 @@ object ModAnalyzer {
         if (files.any { it.path.split('/').any { part -> part.equals("aml", true) } } || "aml" in metadata) {
             recognized["AML package"] = files.count { it.path.contains("aml", true) }.coerceAtLeast(1)
         }
+        val installMethod = ModDetector.detectMethod(files, metadata)
+        val abi = ModDetector.detectArchitecture(context, files, progress)
         val risk = when {
             findings.any { it.level == FindingLevel.CONFIRMED } -> RiskLevel.RED
             findings.any { it.level == FindingLevel.POTENTIAL || it.level == FindingLevel.UNKNOWN } -> RiskLevel.YELLOW
@@ -182,10 +214,16 @@ object ModAnalyzer {
             findings = findings,
             detectedMethods = recognized,
             totalBytes = files.sumOf { it.size },
+            installMethod = installMethod,
+            architectureEvidence = abi,
         )
     }
 
-    fun listTree(resolver: ContentResolver, tree: Uri): List<ModFile> {
+    fun listTree(
+        resolver: ContentResolver,
+        tree: Uri,
+        progress: OperationProgress = NoOperationProgress,
+    ): List<ModFile> {
         val files = mutableListOf<ModFile>()
         val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
         fun walk(folder: Uri, prefix: String, depth: Int) {
@@ -198,6 +236,7 @@ object ModAnalyzer {
                 null, null, null,
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
+                    progress.checkpoint()
                     val id = cursor.getString(0)
                     val name = cursor.getString(1) ?: continue
                     require(name != "." && name != ".." && '/' !in name && '\\' !in name) { "Invalid filename: $name" }
@@ -207,6 +246,8 @@ object ModAnalyzer {
                     else {
                         require(files.size < 200_000) { "Folder contains too many files to scan safely." }
                         files += ModFile(path, uri = uri, size = if (cursor.isNull(3)) 0 else cursor.getLong(3))
+                        progress.update("Discovering mod files", (files.size / 10).coerceAtMost(20),
+                            "${files.size} files found")
                     }
                 }
             } ?: error("Cannot read selected folder")
@@ -215,18 +256,30 @@ object ModAnalyzer {
         return files
     }
 
-    fun listArchive(resolver: ContentResolver, archive: Uri): List<ModFile> {
+    fun listArchive(
+        resolver: ContentResolver,
+        archive: Uri,
+        progress: OperationProgress = NoOperationProgress,
+    ): List<ModFile> {
         val files = mutableListOf<ModFile>()
         var totalBytes = 0L
+        val archiveBytes = runCatching {
+            resolver.query(archive, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
         resolver.openInputStream(archive)?.use { raw ->
-            ZipInputStream(raw).use { zip ->
+            val counted = CountingInputStream(raw)
+            ZipInputStream(counted).use { zip ->
                 while (true) {
+                    progress.checkpoint()
                     val entry = zip.nextEntry ?: break
                     val path = safeRelativePath(entry.name.trimEnd('/'))
                     if (!entry.isDirectory) {
                         var count = 0L
                         val buffer = ByteArray(BUFFER_SIZE)
                         while (true) {
+                            progress.checkpoint()
                             val n = zip.read(buffer)
                             if (n < 0) break
                             count = Math.addExact(count, n.toLong())
@@ -234,9 +287,16 @@ object ModAnalyzer {
                             require(totalBytes <= 64L * 1024 * 1024 * 1024) {
                                 "Archive expands beyond the 64 GiB safety limit."
                             }
+                            val percent = if (archiveBytes > 0) {
+                                (counted.bytesRead * 20 / archiveBytes).coerceIn(0, 20).toInt()
+                            } else (files.size / 10).coerceAtMost(20)
+                            progress.update("Validating ZIP contents", percent,
+                                "${files.size} entries · ${formatBytes(totalBytes)} checked")
                         }
                         require(files.size < 200_000) { "Archive contains too many files to scan safely." }
                         files += ModFile(path, archiveUri = archive, size = if (entry.size >= 0) entry.size else count)
+                        progress.update("Validating ZIP contents", (files.size / 10).coerceAtMost(20),
+                            "${files.size} entries validated")
                     }
                     zip.closeEntry()
                 }
@@ -246,13 +306,81 @@ object ModAnalyzer {
         return files
     }
 
-    private fun readSmallText(context: Context, file: ModFile): String = runCatching {
-        file.open(context).use { input ->
+    fun materializeArchive(
+        context: Context,
+        archive: Uri,
+        files: List<ModFile>,
+        operationId: String,
+        progress: OperationProgress,
+    ): List<ModFile> {
+        require(files.isNotEmpty()) { "No ZIP entries were selected for preparation." }
+        val root = File(context.cacheDir, "mod-input-$operationId")
+        if (root.exists()) require(root.deleteRecursively()) { "Cannot clear interrupted mod cache." }
+        require(root.mkdirs()) { "Cannot create temporary mod cache." }
+        val expected = files.associateBy { it.sourcePath }
+        val materialized = mutableMapOf<String, File>()
+        var totalBytes = 0L
+        val expectedBytes = files.sumOf { it.size }.coerceAtLeast(1L)
+        try {
+            context.contentResolver.openInputStream(archive)?.use { raw ->
+                java.util.zip.ZipInputStream(raw).use { zip ->
+                    while (true) {
+                        progress.checkpoint()
+                        val entry = zip.nextEntry ?: break
+                        val path = safeRelativePath(entry.name.trimEnd('/'))
+                        if (!entry.isDirectory && path in expected) {
+                            require(!materialized.containsKey(path)) { "Duplicate file in archive: $path" }
+                            val target = File(root, path).canonicalFile
+                            require(target.path.startsWith(root.canonicalPath + File.separator)) {
+                                "Unsafe archive output path: $path"
+                            }
+                            require(target.parentFile?.mkdirs() == true || target.parentFile?.isDirectory == true) {
+                                "Cannot create temporary folder for $path"
+                            }
+                            target.outputStream().use { output ->
+                                var copied = 0L
+                                copyWithProgress(zip, output, progress) { bytes ->
+                                    copied = Math.addExact(copied, bytes)
+                                    val fraction = ((totalBytes + copied) * 100 / expectedBytes).coerceIn(0, 100).toInt()
+                                    progress.update("Preparing ZIP entries", 35 + fraction / 10,
+                                        "${materialized.size + 1}/${files.size} files cached · ${formatBytes(totalBytes + copied)}")
+                                }
+                                totalBytes = Math.addExact(totalBytes, copied)
+                            }
+                            materialized[path] = target
+                        } else {
+                            copyWithProgress(zip, DiscardOutputStream, progress)
+                        }
+                        zip.closeEntry()
+                        progress.update("Preparing ZIP entries", 35 + (materialized.size * 10 / files.size),
+                            "${materialized.size}/${files.size} files cached · ${formatBytes(totalBytes)}")
+                    }
+                }
+            } ?: error("Cannot reopen selected mod archive.")
+            require(materialized.keys == expected.keys) { "A mod ZIP entry disappeared during preparation." }
+            return files.map { file -> file.copy(localFile = materialized[file.sourcePath]) }
+        } catch (error: Exception) {
+            if (root.exists() && !root.deleteRecursively()) {
+                throw IllegalStateException(
+                    "${error.message ?: error.javaClass.simpleName}; temporary mod cache could not be removed.",
+                    error,
+                )
+            }
+            throw error
+        }
+    }
+
+    private fun readSmallText(context: Context, file: ModFile, progress: OperationProgress): String = try {
+        file.open(context, progress).use { input ->
             val buffer = ByteArray(32_768)
             val size = input.read(buffer)
             if (size <= 0) "" else String(buffer, 0, size, Charsets.UTF_8)
         }
-    }.getOrDefault("")
+    } catch (error: kotlinx.coroutines.CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        ""
+    }
 
     private fun sourceName(context: Context, source: ModSource): String {
         val uri = if (source.isTree) {
@@ -266,6 +394,23 @@ object ModAnalyzer {
             }
         }.getOrNull()
         return (displayName ?: uri.lastPathSegment ?: "Selected mod").substringAfterLast('/').substringBeforeLast('.')
+    }
+}
+
+private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+    var bytesRead = 0L
+        private set
+
+    override fun read(): Int {
+        val result = super.read()
+        if (result >= 0) bytesRead++
+        return result
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val count = super.read(buffer, offset, length)
+        if (count > 0) bytesRead += count
+        return count
     }
 }
 
