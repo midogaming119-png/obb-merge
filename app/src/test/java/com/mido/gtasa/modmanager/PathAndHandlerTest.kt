@@ -124,4 +124,28 @@ class PathAndHandlerTest {
         assertArrayEquals(source, output.toByteArray())
         assertTrue(checkpoints > 0)
     }
+
+    @Test
+    fun mapsProgressRangesAndPreservesCheckpoints() {
+        val updates = mutableListOf<Int>()
+        var checkpoints = 0
+        val parent = object : OperationProgress {
+            override fun checkpoint() {
+                checkpoints++
+            }
+
+            override fun update(stage: String, percent: Int, detail: String) {
+                updates += percent
+            }
+        }
+        val range = ProgressRange(parent, 30, 45)
+
+        range.update("reading", 0)
+        range.update("reading", 50)
+        range.update("reading", 100)
+        range.checkpoint()
+
+        assertEquals(listOf(30, 37, 45), updates)
+        assertEquals(1, checkpoints)
+    }
 }

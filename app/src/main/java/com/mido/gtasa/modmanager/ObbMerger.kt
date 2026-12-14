@@ -62,12 +62,16 @@ object ObbMerger {
     private fun prepare(context: Context, inputs: ObbInputs, materializeForWrite: Boolean = false): Plan {
         val progress = inputs.progress
         progress.update("Scanning main.obb", 0)
-        val main = scanArchive(context, inputs.main, progress, 0, 15, "Scanning main.obb")
+        val main = scanArchive(context, inputs.main, ProgressRange(progress, 0, 15), 0, 100, "Scanning main.obb")
         progress.update("Scanning patch.obb", 15)
-        val patch = scanArchive(context, inputs.patch, progress, 15, 30, "Scanning patch.obb")
+        val patch = scanArchive(context, inputs.patch, ProgressRange(progress, 15, 30), 0, 100, "Scanning patch.obb")
         progress.update("Reading mod files", 30)
-        val discovered = if (inputs.mod.isTree) ModAnalyzer.listTree(context.contentResolver, inputs.mod.uri, progress)
-        else ModAnalyzer.listArchive(context.contentResolver, inputs.mod.uri, progress)
+        val modReadProgress = ProgressRange(progress, 30, 45)
+        val discovered = if (inputs.mod.isTree) {
+            ModAnalyzer.listTree(context.contentResolver, inputs.mod.uri, modReadProgress)
+        } else {
+            ModAnalyzer.listArchive(context.contentResolver, inputs.mod.uri, modReadProgress)
+        }
         require(discovered.isNotEmpty()) { "The selected mod contains no files." }
         val explicitlyRenamed = applyRenameRules(discovered, inputs.renameRules)
         val variantRenames = inputs.textureVariant?.let { textureVariantRenameRules(explicitlyRenamed, it) }.orEmpty()
@@ -114,12 +118,16 @@ object ObbMerger {
             },
             excludedFiles = excluded.map { "${it.path} (${ModDetector.classifyFile(it).name})" },
         )
-        progress.update("Mod structure analyzed", 45, "${mods.size} OBB files; ${excluded.size} routed elsewhere")
+        progress.update("Mod structure analyzed", 48, "${mods.size} OBB files; ${excluded.size} routed elsewhere")
         val cacheId = if (materializeForWrite && !inputs.mod.isTree) java.util.UUID.randomUUID().toString() else null
         val filesForWrite = if (cacheId != null) {
-            progress.update("Preparing mod files for OBB writing", 45)
-            ModAnalyzer.materializeArchive(context, inputs.mod.uri, mods, cacheId, progress)
+            progress.update("Preparing mod files for OBB writing", 48)
+            ModAnalyzer.materializeArchive(
+                context, inputs.mod.uri, mods, cacheId, ProgressRange(progress, 48, 60),
+            )
         } else mods
+        if (materializeForWrite) progress.update("Mod files ready for OBB writing", 60)
+        else progress.update("OBB preview ready", 100, "${mods.size} OBB files analyzed")
         return Plan(main, patch, filesForWrite, preview, additions,
             cacheId?.let { File(context.cacheDir, "mod-input-$it") })
     }
@@ -144,17 +152,27 @@ object ObbMerger {
             mainOut = mainOutput
             val patchOutput = createUnique(context, inputs.outputTree, patchPartialName)
             patchOut = patchOutput
-            inputs.progress.update("Writing main OBB copy", 45)
-            writeArchive(context, inputs.main, mainOutput, replacementMap,
+            val mainMods = replacementMap.filterKeys {
+                it in mainEntries.files || inputs.newFilesTarget == "main" && it in additions
+            }
+            val patchMods = replacementMap.filterKeys {
+                it in patchEntries.files || inputs.newFilesTarget == "patch" && it in additions
+            }
+            inputs.progress.update("Writing main OBB copy", 60)
+            writeArchive(context, inputs.main, mainOutput, mainMods,
                 if (inputs.newFilesTarget == "main") additions else emptySet(),
-                mainEntries.uncompressedBytes, inputs.progress, 45, 65, "Writing main OBB")
-            inputs.progress.update("Writing patch OBB copy", 65)
-            writeArchive(context, inputs.patch, patchOutput, replacementMap,
+                mainEntries.uncompressedBytes, inputs.progress, 60, 75, "Writing main OBB")
+            inputs.progress.update("Writing patch OBB copy", 75)
+            writeArchive(context, inputs.patch, patchOutput, patchMods,
                 if (inputs.newFilesTarget == "patch") additions else emptySet(),
-                patchEntries.uncompressedBytes, inputs.progress, 65, 82, "Writing patch OBB")
-            inputs.progress.update("Verifying generated OBB files", 82)
-            val mainCheck = scanArchive(context, mainOutput, inputs.progress, 82, 91, "Verifying main output")
-            val patchCheck = scanArchive(context, patchOutput, inputs.progress, 91, 99, "Verifying patch output")
+                patchEntries.uncompressedBytes, inputs.progress, 75, 88, "Writing patch OBB")
+            inputs.progress.update("Verifying generated OBB files", 88)
+            val mainCheck = scanArchive(
+                context, mainOutput, ProgressRange(inputs.progress, 88, 94), 0, 100, "Verifying main output",
+            )
+            val patchCheck = scanArchive(
+                context, patchOutput, ProgressRange(inputs.progress, 94, 99), 0, 100, "Verifying patch output",
+            )
             val expectedMain = mainEntries.paths + if (inputs.newFilesTarget == "main") additions else emptySet()
             val expectedPatch = patchEntries.paths + if (inputs.newFilesTarget == "patch") additions else emptySet()
             require(mainCheck.paths == expectedMain) { "Main output verification failed." }
@@ -215,7 +233,8 @@ object ObbMerger {
         var totalBytes = 0L
         val expectedBytes = querySize(context, uri).coerceAtLeast(1L)
         context.contentResolver.openInputStream(uri)?.use { raw ->
-            ZipInputStream(raw).use { zip ->
+            val counted = CountingInputStream(raw)
+            ZipInputStream(counted).use { zip ->
                 while (true) {
                     progress.checkpoint()
                     val entry = zip.nextEntry ?: break
@@ -233,15 +252,16 @@ object ObbMerger {
                         require(entryBytes <= ZIP32_LIMIT && totalBytes <= ZIP32_LIMIT) {
                             "Archive exceeds this build's ZIP32 limit; ZIP64 output is not supported."
                         }
-                        val fraction = (totalBytes * 100 / expectedBytes).coerceIn(0, 100).toInt()
+                        val fraction = (counted.bytesRead * 100 / expectedBytes).coerceIn(0, 99).toInt()
                         progress.update(stage, startPercent + (endPercent - startPercent) * fraction / 100,
-                            "${paths.size} entries · ${formatBytes(totalBytes)}")
+                            "${paths.size} entries · ${formatBytes(counted.bytesRead)} of ${formatBytes(expectedBytes)} read")
                     }
                     zip.closeEntry()
                 }
             }
         } ?: error("Cannot open OBB archive.")
         require(paths.isNotEmpty()) { "Selected file is not a readable ZIP-compatible OBB archive." }
+        progress.update(stage, endPercent, "${paths.size} entries verified")
         return ArchiveListing(paths, files, directories, totalBytes)
     }
 
@@ -259,6 +279,7 @@ object ObbMerger {
     ) {
         val written = hashSetOf<String>()
         var copiedBytes = 0L
+        val workBytes = Math.addExact(totalBytes, mods.values.sumOf { it.size }).coerceAtLeast(1L)
         context.contentResolver.openInputStream(source)?.use { input ->
             val rawOutput = context.contentResolver.openOutputStream(destination, "wt")
                 ?: error("Cannot write output archive.")
@@ -278,15 +299,18 @@ object ObbMerger {
                             out.putNextEntry(outputEntry)
                             val replacement = mods[name]
                             if (!entry.isDirectory && replacement != null) {
-                                copyWithProgress(zip, DiscardOutputStream, progress)
+                                copyWithProgress(zip, DiscardOutputStream, progress) { bytes ->
+                                    copiedBytes = Math.addExact(copiedBytes, bytes)
+                                    reportWriteProgress(progress, stage, copiedBytes, workBytes, startPercent, endPercent)
+                                }
                                 replacement.copyTo(context, out, progress) { bytes ->
                                     copiedBytes = Math.addExact(copiedBytes, bytes)
-                                    reportWriteProgress(progress, stage, copiedBytes, totalBytes, startPercent, endPercent)
+                                    reportWriteProgress(progress, stage, copiedBytes, workBytes, startPercent, endPercent)
                                 }
                             } else if (!entry.isDirectory) {
                                 copyWithProgress(zip, out, progress) { bytes ->
                                     copiedBytes = Math.addExact(copiedBytes, bytes)
-                                    reportWriteProgress(progress, stage, copiedBytes, totalBytes, startPercent, endPercent)
+                                    reportWriteProgress(progress, stage, copiedBytes, workBytes, startPercent, endPercent)
                                 }
                             }
                             out.closeEntry()
@@ -298,7 +322,7 @@ object ObbMerger {
                             out.putNextEntry(ZipEntry(path))
                             mod.copyTo(context, out, progress) { bytes ->
                                 copiedBytes = Math.addExact(copiedBytes, bytes)
-                                reportWriteProgress(progress, stage, copiedBytes, totalBytes, startPercent, endPercent)
+                                reportWriteProgress(progress, stage, copiedBytes, workBytes, startPercent, endPercent)
                             }
                             out.closeEntry()
                         }
@@ -307,6 +331,7 @@ object ObbMerger {
                 }
             }
         } ?: error("Cannot open OBB archive.")
+        progress.update(stage, endPercent, "${formatBytes(copiedBytes)} processed")
     }
 
     private fun createUnique(context: Context, tree: Uri, desiredName: String): Uri {

@@ -5,7 +5,6 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
-import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.File
 import java.util.Locale
@@ -342,7 +341,7 @@ object ModAnalyzer {
                                 copyWithProgress(zip, output, progress) { bytes ->
                                     copied = Math.addExact(copied, bytes)
                                     val fraction = ((totalBytes + copied) * 100 / expectedBytes).coerceIn(0, 100).toInt()
-                                    progress.update("Preparing ZIP entries", 35 + fraction / 10,
+                                    progress.update("Preparing ZIP entries", 10 + fraction * 80 / 100,
                                         "${materialized.size + 1}/${files.size} files cached · ${formatBytes(totalBytes + copied)}")
                                 }
                                 totalBytes = Math.addExact(totalBytes, copied)
@@ -352,12 +351,13 @@ object ModAnalyzer {
                             copyWithProgress(zip, DiscardOutputStream, progress)
                         }
                         zip.closeEntry()
-                        progress.update("Preparing ZIP entries", 35 + (materialized.size * 10 / files.size),
+                        progress.update("Preparing ZIP entries", 10 + (materialized.size * 80 / files.size),
                             "${materialized.size}/${files.size} files cached · ${formatBytes(totalBytes)}")
                     }
                 }
             } ?: error("Cannot reopen selected mod archive.")
             require(materialized.keys == expected.keys) { "A mod ZIP entry disappeared during preparation." }
+            progress.update("ZIP entries prepared", 100, "${materialized.size} files cached")
             return files.map { file -> file.copy(localFile = materialized[file.sourcePath]) }
         } catch (error: Exception) {
             if (root.exists() && !root.deleteRecursively()) {
@@ -394,23 +394,6 @@ object ModAnalyzer {
             }
         }.getOrNull()
         return (displayName ?: uri.lastPathSegment ?: "Selected mod").substringAfterLast('/').substringBeforeLast('.')
-    }
-}
-
-private class CountingInputStream(input: InputStream) : FilterInputStream(input) {
-    var bytesRead = 0L
-        private set
-
-    override fun read(): Int {
-        val result = super.read()
-        if (result >= 0) bytesRead++
-        return result
-    }
-
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        val count = super.read(buffer, offset, length)
-        if (count > 0) bytesRead += count
-        return count
     }
 }
 

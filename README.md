@@ -8,7 +8,7 @@ A Kotlin Android app targeting Android 12+ with a Material 3 interface, Arabic/E
 - **Estimated Compatibility** results (GREEN / YELLOW / RED) with confirmed, potential, and unknown findings. Static checks cannot guarantee compatibility or predict every runtime crash.
 - Copy-based installation into a user-selected folder, preserving relative paths. Existing files are backed up to private app storage before replacement; installed-file ownership is tracked.
 - Installed-mod inventory, conflict prevention for tracked paths, rename-based enable/disable when supported by the selected document provider, uninstall with original-file restoration, and retained backup/history records.
-- Durable WorkManager operations with a visible progress indicator, foreground notification, and pause/resume at streaming checkpoints; installs and OBB output continue if the app leaves the foreground.
+- Durable WorkManager operations with ordered, phase-based progress (OBB scan, mod read, write, verification), a foreground notification, and pause/resume at streaming checkpoints; installs and OBB output continue if the app leaves the foreground.
 - Heuristic routing for CLEO, AML/native, Mod Loader, and OBB assets. Mixed packages require an explicit file group; CLEO files are excluded from OBB output. ZIP input is streamed to private temporary storage before installation/building.
 - 32-bit/64-bit evidence from Android ABI folder names and ELF/PE headers, plus optional validated `old/path -> new/path` mappings and ETC/PVR/DXT filename presets for `.rename.dat` texture variants.
 - OBB replacement/addition preview and creation of new, uniquely named `main` and `patch` archives. Source OBBs are never overwritten; output archives are reopened and verified.

@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -171,12 +173,19 @@ class MainActivity : ComponentActivity() {
                     }
                     OperationType.OBB_PREVIEW.name -> {
                         obbPreview = PreviewStore.read(this@MainActivity, info.id.toString())
-                        status = tr(arabic, "اكتمل تحليل OBB. راجع المسارات المستبعدة والمعاينة.", "OBB analysis complete. Review excluded paths and changes.")
+                        status = if (obbPreview == null) {
+                            tr(arabic,
+                                "انتهى التحليل لكن تعذر تحميل المعاينة. أعد الفحص أو تحقق من مساحة التطبيق.",
+                                "Analysis finished, but the preview could not be loaded. Run it again or check app storage.")
+                        } else {
+                            tr(arabic, "اكتمل تحليل OBB. راجع المعاينة ثم تابع إلى إنشاء الملفات.", "OBB analysis complete. Review the preview, then continue to build.")
+                        }
                     }
                     OperationType.OBB_MERGE.name -> {
                         obbPreview = PreviewStore.read(this@MainActivity, info.id.toString())
                         val result = readObbOperationResult(this@MainActivity, info.id.toString())
-                        status = if (result == null) tr(arabic, "اكتمل إنشاء ملفات OBB.", "OBB files were created.")
+                        status = if (result == null) tr(arabic,
+                            "انتهى العامل دون تفاصيل الملفات. تحقق من مجلد الإخراج المحدد.", "The worker finished without output details. Check the selected output folder.")
                         else "Verified: ${result.optString("mainName")} and ${result.optString("patchName")}. " +
                             result.optJSONArray("warnings")?.let { warnings ->
                                 (0 until warnings.length()).joinToString(" ") { warnings.optString(it) }
@@ -407,16 +416,19 @@ class MainActivity : ComponentActivity() {
                                     onPreview = {
                                         if (obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget) == null) status = tr(
                                             arabic, "اختر main.obb وpatch.obb والمود ومجلد الإخراج.", "Select main.obb, patch.obb, a mod, and an output folder.",
-                                        ) else submitOperation(OperationRequest(
-                                            type = OperationType.OBB_PREVIEW,
-                                            source = obbMod,
-                                            main = obbMain,
-                                            patch = obbPatch,
-                                            output = obbOutput,
-                                            newFilesTarget = newFilesTarget,
-                                            renameRules = renameRulesText,
-                                            textureVariant = obbTextureVariant,
-                                        ))
+                                        ) else {
+                                            obbPreview = null
+                                            submitOperation(OperationRequest(
+                                                type = OperationType.OBB_PREVIEW,
+                                                source = obbMod,
+                                                main = obbMain,
+                                                patch = obbPatch,
+                                                output = obbOutput,
+                                                newFilesTarget = newFilesTarget,
+                                                renameRules = renameRulesText,
+                                                textureVariant = obbTextureVariant,
+                                            ))
+                                        }
                                     },
                                     onMerge = {
                                         if (obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget) == null || obbPreview == null) status = tr(arabic, "حلّل التغييرات أولًا ثم راجع المعاينة.", "Analyze and review the changes first.")
@@ -795,6 +807,10 @@ private fun ObbPage(
     onMain: () -> Unit, onPatch: () -> Unit, onModFile: () -> Unit, onModFolder: () -> Unit,
     onOutput: () -> Unit, onTarget: (String) -> Unit, onPreview: () -> Unit, onMerge: () -> Unit,
 ) {
+    val previewRequester = remember { BringIntoViewRequester() }
+    LaunchedEffect(preview) {
+        if (preview != null) previewRequester.bringIntoView()
+    }
     Text(tr(arabic, "ينشئ أرشيفات جديدة ويتحقق من سلامة ZIP والمسارات المكررة. لا يلمس ملفات OBB الأصلية. إعادة الضغط قد لا تكون متوافقة مع تنسيق اللعبة.",
         "Creates new archives and verifies ZIP integrity and duplicate paths. Source OBBs are untouched. Recompression may not match the game's expected archive format."))
     SelectionButton(arabic, "1. main.obb", main, onMain)
@@ -841,7 +857,10 @@ private fun ObbPage(
     Button(onClick = onPreview, modifier = Modifier.fillMaxWidth()) { Text(tr(arabic, "فحص ومعاينة التغييرات", "Analyze and preview changes")) }
     preview?.let { value ->
         var visibleChanges by remember(value.changes.size) { mutableStateOf(40) }
-        Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        Card(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                .bringIntoViewRequester(previewRequester),
+        ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(tr(arabic, "معاينة OBB", "OBB preview"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text("main: ${value.mainEntries} · patch: ${value.patchEntries} · mod: ${value.modFiles}")

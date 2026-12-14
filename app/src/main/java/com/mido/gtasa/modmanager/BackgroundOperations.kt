@@ -24,6 +24,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 
 const val OPERATION_WORK_NAME = "gta-sa-mod-manager-operation"
@@ -327,7 +328,7 @@ class ModOperationWorker(context: Context, params: WorkerParameters) : Coroutine
                 OperationControl.saveProgress(applicationContext, operationId, "Paused", lastPercent)
                 val now = System.currentTimeMillis()
                 if (now - lastNotifyAt > 1_000) {
-                    setProgressAsync(workDataOf(
+                    publishProgress(workDataOf(
                         "operation_id" to operationId,
                         "operation_type" to inputData.getString("operation_type"),
                         "stage" to "Paused",
@@ -355,7 +356,7 @@ class ModOperationWorker(context: Context, params: WorkerParameters) : Coroutine
                 stage != lastReportedStage || now - lastNotifyAt >= 500 || lastPercent == 100
             if (reportUpdate) {
                 OperationControl.saveProgress(applicationContext, operationId, stage, lastPercent)
-                setProgressAsync(workDataOf(
+                publishProgress(workDataOf(
                     "operation_id" to operationId,
                     "operation_type" to inputData.getString("operation_type"),
                     "stage" to stage,
@@ -367,6 +368,20 @@ class ModOperationWorker(context: Context, params: WorkerParameters) : Coroutine
                 lastNotifyAt = now
                 lastReportedPercent = lastPercent
                 lastReportedStage = stage
+            }
+        }
+
+        private fun publishProgress(data: Data) {
+            try {
+                setProgressAsync(data).get()
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw kotlinx.coroutines.CancellationException("Interrupted while recording operation progress.")
+            } catch (error: ExecutionException) {
+                throw IllegalStateException(
+                    "Could not persist operation progress: ${error.cause?.message ?: error.message}",
+                    error.cause ?: error,
+                )
             }
         }
 
