@@ -45,6 +45,7 @@ data class OperationRequest(
     val newFilesTarget: String = "patch",
     val renameRules: String = "",
     val installCategory: String = "ALL",
+    val textureVariant: String = "",
     val modId: String? = null,
     val enabled: Boolean = true,
 )
@@ -63,6 +64,7 @@ fun enqueueOperation(context: Context, request: OperationRequest): UUID {
         .putString("operation_type", request.type.name)
         .putString("rename_rules", request.renameRules)
         .putString("install_category", request.installCategory)
+        .putString("texture_variant", request.textureVariant)
         .putString("new_files_target", request.newFilesTarget)
         .putBoolean("enabled", request.enabled)
     request.modId?.let { data.putString("mod_id", it) }
@@ -293,7 +295,13 @@ class ModOperationWorker(context: Context, params: WorkerParameters) : Coroutine
         val mod = requiredSource()
         val output = Uri.parse(inputData.getString("output_uri") ?: error("Output folder is missing."))
         val rules = parseRenameRules(inputData.getString("rename_rules").orEmpty())
-        return ObbInputs(main, patch, mod, output, inputData.getString("new_files_target") ?: "patch", rules, progress)
+        val variant = inputData.getString("texture_variant")
+            ?.takeIf(String::isNotBlank)
+            ?.let { TextureVariant.valueOf(it) }
+        return ObbInputs(
+            main, patch, mod, output, inputData.getString("new_files_target") ?: "patch",
+            rules, progress, variant,
+        )
     }
 
     private fun createForegroundInfo(stage: String, percent: Int, paused: Boolean): ForegroundInfo {

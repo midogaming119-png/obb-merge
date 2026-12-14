@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
             var obbModTree by rememberSaveable { mutableStateOf<Uri?>(null) }
             var obbOutput by rememberSaveable { mutableStateOf<Uri?>(null) }
             var newFilesTarget by remember { mutableStateOf("patch") }
+            var obbTextureVariant by rememberSaveable { mutableStateOf("") }
             var obbPreview by remember { mutableStateOf<ArchivePreview?>(null) }
             var installed by remember { mutableStateOf(installManager.all()) }
             var confirmation by remember { mutableStateOf<ConfirmDialog?>(null) }
@@ -394,7 +395,7 @@ class MainActivity : ComponentActivity() {
                                 )
                                 Page.OBB -> ObbPage(
                                     arabic, obbMain, obbPatch, obbModFile, obbModTree, obbOutput,
-                                    newFilesTarget, obbPreview, renameRulesText,
+                                    newFilesTarget, obbPreview, renameRulesText, obbTextureVariant,
                                     onMain = { chooseMain.launch(arrayOf("*/*")) },
                                     onPatch = { choosePatch.launch(arrayOf("*/*")) },
                                     onModFile = { chooseObbModFile.launch(arrayOf("*/*")) },
@@ -402,6 +403,7 @@ class MainActivity : ComponentActivity() {
                                     onOutput = { chooseObbOutput.launch(null) },
                                     onTarget = { newFilesTarget = it; obbPreview = null },
                                     onRenameRules = { renameRulesText = it; obbPreview = null },
+                                    onTextureVariant = { obbTextureVariant = it; obbPreview = null },
                                     onPreview = {
                                         if (obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget) == null) status = tr(
                                             arabic, "اختر main.obb وpatch.obb والمود ومجلد الإخراج.", "Select main.obb, patch.obb, a mod, and an output folder.",
@@ -413,6 +415,7 @@ class MainActivity : ComponentActivity() {
                                             output = obbOutput,
                                             newFilesTarget = newFilesTarget,
                                             renameRules = renameRulesText,
+                                            textureVariant = obbTextureVariant,
                                         ))
                                     },
                                     onMerge = {
@@ -432,6 +435,7 @@ class MainActivity : ComponentActivity() {
                                                 output = obbOutput,
                                                 newFilesTarget = newFilesTarget,
                                                 renameRules = renameRulesText,
+                                                textureVariant = obbTextureVariant,
                                             ))
                                         }
                                     },
@@ -786,7 +790,8 @@ private fun InstalledPage(
 @Composable
 private fun ObbPage(
     arabic: Boolean, main: Uri?, patch: Uri?, modFile: Uri?, modTree: Uri?, output: Uri?,
-    newFilesTarget: String, preview: ArchivePreview?, renameRules: String, onRenameRules: (String) -> Unit,
+    newFilesTarget: String, preview: ArchivePreview?, renameRules: String, textureVariant: String,
+    onRenameRules: (String) -> Unit, onTextureVariant: (String) -> Unit,
     onMain: () -> Unit, onPatch: () -> Unit, onModFile: () -> Unit, onModFolder: () -> Unit,
     onOutput: () -> Unit, onTarget: (String) -> Unit, onPreview: () -> Unit, onMerge: () -> Unit,
 ) {
@@ -806,14 +811,29 @@ private fun ObbPage(
         Spacer(Modifier.width(8.dp))
         OutlinedButton(onClick = { onTarget("main") }) { Text("${if (newFilesTarget == "main") "✓ " else ""}main.obb") }
     }
+    Text(tr(arabic, "صيغة اسم ملف نسيج بديلة", "Optional texture filename variant"),
+        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        listOf("" to "None", "ETC" to "ETC", "PVR" to "PVR", "DXT" to "DXT").forEach { (value, label) ->
+            if (textureVariant == value) Button(onClick = { onTextureVariant(value) }) { Text(label) }
+            else OutlinedButton(onClick = { onTextureVariant(value) }) { Text(label) }
+        }
+    }
+    Text(
+        tr(arabic,
+            "يغيّر هذا الخيار الاسم فقط: filename.rename.dat ← filename.etc.dat / filename.pvr.dat / filename.dxt.dat. لا يحوّل بيانات النسيج ولا يكتشف دعم CPU/GPU؛ اختره فقط إذا كانت بيانات المود مشفّرة مسبقًا للصيغة المستهدفة.",
+            "This changes the filename only: filename.rename.dat → filename.etc.dat / filename.pvr.dat / filename.dxt.dat. It does not convert texture data or detect CPU/GPU support; use only when the mod already contains data encoded for that target format."),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error,
+    )
     OutlinedTextField(
         value = renameRules,
         onValueChange = onRenameRules,
         modifier = Modifier.fillMaxWidth(),
         label = { Text(tr(arabic, "إعادة تسمية المسارات (اختياري)", "Optional path renames")) },
         supportingText = {
-            Text(tr(arabic, "سطر لكل قاعدة: اسم/قديم.txd -> اسم/الجديد.txd. تُطبق على ملفات المود فقط.",
-                "One mapping per line: old/name.txd -> new/name.txd. Applies to mod files only."))
+            Text(tr(arabic, "سطر لكل قاعدة: المسار/القديم.dat -> المسار/الجديد.dat. مثال: texdb/file.rename.dat -> texdb/file.pvr.dat.",
+                "One mapping per line: path/old.dat -> path/new.dat. Example: texdb/file.rename.dat -> texdb/file.pvr.dat."))
         },
         minLines = 2,
         maxLines = 4,

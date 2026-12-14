@@ -34,6 +34,7 @@ data class ObbInputs(
     val newFilesTarget: String,
     val renameRules: List<RenameRule> = emptyList(),
     val progress: OperationProgress = NoOperationProgress,
+    val textureVariant: TextureVariant? = null,
 )
 data class ObbResult(
     val mainName: String,
@@ -68,7 +69,9 @@ object ObbMerger {
         val discovered = if (inputs.mod.isTree) ModAnalyzer.listTree(context.contentResolver, inputs.mod.uri, progress)
         else ModAnalyzer.listArchive(context.contentResolver, inputs.mod.uri, progress)
         require(discovered.isNotEmpty()) { "The selected mod contains no files." }
-        val renamed = applyRenameRules(discovered, inputs.renameRules)
+        val explicitlyRenamed = applyRenameRules(discovered, inputs.renameRules)
+        val variantRenames = inputs.textureVariant?.let { textureVariantRenameRules(explicitlyRenamed, it) }.orEmpty()
+        val renamed = applyRenameRules(explicitlyRenamed, variantRenames)
         val excluded = renamed.filter { ModDetector.classifyFile(it) != FileInstallKind.OBB_ASSET }
         val mods = renamed.filter { ModDetector.classifyFile(it) == FileInstallKind.OBB_ASSET }
         require(mods.isNotEmpty()) {

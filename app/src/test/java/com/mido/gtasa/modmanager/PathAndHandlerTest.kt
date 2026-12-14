@@ -60,6 +60,28 @@ class PathAndHandlerTest {
     }
 
     @Test
+    fun createsExplicitGpuTextureVariantFilenameRulesWithoutChangingContentSource() {
+        val source = ModFile("texdb/gta3.rename.dat")
+        val rules = textureVariantRenameRules(listOf(source), TextureVariant.PVR)
+        val renamed = applyRenameRules(listOf(source), rules).single()
+
+        assertEquals("texdb/gta3.pvr.dat", renamed.path)
+        assertEquals("texdb/gta3.rename.dat", renamed.sourcePath)
+        assertEquals(
+            "texdb/gta3.etc.dat",
+            applyRenameRules(listOf(source), textureVariantRenameRules(listOf(source), TextureVariant.ETC)).single().path,
+        )
+        assertEquals(
+            "texdb/gta3.dxt.dat",
+            applyRenameRules(listOf(source), textureVariantRenameRules(listOf(source), TextureVariant.DXT)).single().path,
+        )
+        assertEquals(
+            emptyList<RenameRule>(),
+            textureVariantRenameRules(listOf(ModFile("texdb/gta3.dat")), TextureVariant.ETC),
+        )
+    }
+
+    @Test
     fun rejectsRenameCollisionsAndUnsafeDestinations() {
         assertThrows(IllegalArgumentException::class.java) {
             parseRenameRules("models/a.dff -> models/x.dff\nmodels/b.dff -> models/x.dff")

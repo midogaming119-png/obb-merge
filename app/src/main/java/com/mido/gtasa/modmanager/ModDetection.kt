@@ -11,6 +11,12 @@ enum class FileInstallKind {
     CLEO, AML_NATIVE, MOD_LOADER, OBB_ASSET, OTHER
 }
 
+enum class TextureVariant(val fileSuffix: String) {
+    ETC(".etc.dat"),
+    PVR(".pvr.dat"),
+    DXT(".dxt.dat"),
+}
+
 object ModDetector {
     private val obbExtensions = setOf(
         "dff", "txd", "col", "dat", "ide", "ipl", "img", "ifp", "anm", "wav", "mp3", "ogg", "adf",
@@ -139,6 +145,15 @@ object ModDetector {
 }
 
 data class RenameRule(val from: String, val to: String)
+
+fun textureVariantRenameRules(files: List<ModFile>, variant: TextureVariant): List<RenameRule> =
+    files.mapNotNull { file ->
+        if (file.path.endsWith(".rename.dat", ignoreCase = true)) {
+            RenameRule(file.path, file.path.dropLast(".rename.dat".length) + variant.fileSuffix)
+        } else {
+            null
+        }
+    }
 
 fun parseRenameRules(text: String): List<RenameRule> {
     if (text.isBlank()) return emptyList()
