@@ -53,6 +53,7 @@ fun enqueueOperation(context: Context, request: OperationRequest): UUID {
     val id = UUID.randomUUID().toString()
     context.getSharedPreferences("operation_control", Context.MODE_PRIVATE).edit()
         .putString("active_id", id)
+        .putString("type:$id", request.type.name)
         .putBoolean("paused:$id", false)
         .putString("stage", "Queued")
         .putInt("percent", 0)
@@ -471,12 +472,12 @@ object PreviewStore {
 }
 
 fun pauseOperation(context: Context, info: WorkInfo) {
-    val id = info.progress.getString("operation_id") ?: info.inputData.getString("operation_id") ?: return
+    val id = info.progress.getString("operation_id") ?: info.id.toString()
     OperationControl.setPaused(context, id, true)
 }
 
 fun resumeOperation(context: Context, info: WorkInfo) {
-    val id = info.progress.getString("operation_id") ?: info.inputData.getString("operation_id") ?: return
+    val id = info.progress.getString("operation_id") ?: info.id.toString()
     OperationControl.setPaused(context, id, false)
 }
 

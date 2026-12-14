@@ -35,3 +35,16 @@ fun copyWithProgress(
         onBytes(count.toLong())
     }
 }
+
+fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val units = listOf("KB", "MB", "GB", "TB")
+    var value = bytes.toDouble()
+    var unit = units.first()
+    for (next in units) {
+        value /= 1024.0
+        unit = next
+        if (value < 1024 || next == units.last()) break
+    }
+    return "%.1f %s".format(value, unit)
+}

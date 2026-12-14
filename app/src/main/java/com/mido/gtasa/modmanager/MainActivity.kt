@@ -141,7 +141,8 @@ class MainActivity : ComponentActivity() {
                 ) return@LaunchedEffect
                 handledOperationId = info.id.toString()
                 val operationType = info.outputData.getString("operation_type")
-                    ?: info.inputData.getString("operation_type")
+                    ?: getSharedPreferences("operation_control", MODE_PRIVATE)
+                        .getString("type:${info.id}", null)
                 if (info.state == WorkInfo.State.FAILED) {
                     status = "${tr(arabic, "فشلت العملية", "Operation failed")}: " +
                         (info.outputData.getString("error") ?: tr(arabic, "خطأ غير معروف", "Unknown error"))
@@ -400,7 +401,6 @@ class MainActivity : ComponentActivity() {
                                     onModFolder = { chooseObbModTree.launch(null) },
                                     onOutput = { chooseObbOutput.launch(null) },
                                     onTarget = { newFilesTarget = it; obbPreview = null },
-                                    renameRules = renameRulesText,
                                     onRenameRules = { renameRulesText = it; obbPreview = null },
                                     onPreview = {
                                         if (obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget) == null) status = tr(
@@ -910,16 +910,3 @@ private fun NoteCard(arabic: Boolean, text: String) {
 
 private fun selectionLabel(arabic: Boolean, uri: Uri?): String =
     uri?.lastPathSegment?.substringAfterLast('/') ?: tr(arabic, "غير محدد", "Not selected")
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes < 1024) return "$bytes B"
-    val units = listOf("KB", "MB", "GB", "TB")
-    var value = bytes.toDouble()
-    var unit = units.first()
-    for (next in units) {
-        value /= 1024.0
-        unit = next
-        if (value < 1024 || next == units.last()) break
-    }
-    return "%.1f %s".format(value, unit)
-}

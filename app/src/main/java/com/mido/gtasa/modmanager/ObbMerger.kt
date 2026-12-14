@@ -91,7 +91,7 @@ object ObbMerger {
         }
 
         val all = main.paths + patch.paths
-        val additions = mods.map { it.path }.filterNot(all::contains)
+        val additions = mods.map { it.path }.filterNot(all::contains).toSet()
         val preview = ArchivePreview(
             mainEntries = main.paths.size,
             patchEntries = patch.paths.size,
