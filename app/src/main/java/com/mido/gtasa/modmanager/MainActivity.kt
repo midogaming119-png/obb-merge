@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -800,6 +801,7 @@ private fun InstalledPage(
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun ObbPage(
     arabic: Boolean, main: Uri?, patch: Uri?, modFile: Uri?, modTree: Uri?, output: Uri?,
     newFilesTarget: String, preview: ArchivePreview?, renameRules: String, textureVariant: String,
