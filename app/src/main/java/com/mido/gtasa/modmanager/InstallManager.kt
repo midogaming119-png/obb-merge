@@ -19,6 +19,7 @@ data class InstalledMod(
     val enabled: Boolean,
     val files: List<InstalledFile>,
     val installed: Boolean = true,
+    val operationKey: String? = null,
 )
 
 class InstallManager(private val context: Context) {
@@ -41,18 +42,40 @@ class InstallManager(private val context: Context) {
                     val file = files.getJSONObject(fileIndex)
                     InstalledFile(file.getString("path"), file.optString("backup").takeIf { it.isNotEmpty() })
                 },
+                operationKey = value.optString("operationKey").takeIf(String::isNotEmpty),
             )
         }
     }
 
     fun backupsBytes(): Long = backupRoot.walkTopDown().filter(File::isFile).sumOf { it.length() }
 
-    fun install(report: CompatibilityReport, tree: Uri, log: (String) -> Unit): InstalledMod {
+    fun install(
+        report: CompatibilityReport,
+        tree: Uri,
+        log: (String) -> Unit = {},
+        progress: OperationProgress = NoOperationProgress,
+        operationKey: String? = null,
+    ): InstalledMod {
         require(report.files.isNotEmpty()) { "No files to install." }
+        val all = all().toMutableList()
+        val interrupted = operationKey?.let { key -> all.firstOrNull { it.operationKey == key } }
+        if (interrupted != null) {
+            require(interrupted.tree == tree.toString()) { "Interrupted install destination changed; refusing recovery." }
+            interrupted.files.asReversed().forEach { file ->
+                progress.checkpoint()
+                restorePath(context, tree, file, interrupted.enabled, progress)
+            }
+            val interruptedIndex = all.indexOfFirst { it.id == interrupted.id }
+            all[interruptedIndex] = interrupted.copy(enabled = false, installed = false, operationKey = null)
+            save(all)
+            logEvent("Recovered an interrupted installation of ${interrupted.name}; retained its backups.")
+        }
         val id = UUID.randomUUID().toString()
         val modName = report.modName.ifBlank { "GTA SA mod" }
-        val mod = InstalledMod(id, modName, tree.toString(), System.currentTimeMillis(), true, emptyList())
-        val all = all().toMutableList()
+        val mod = InstalledMod(
+            id, modName, tree.toString(), System.currentTimeMillis(), true, emptyList(),
+            installed = false, operationKey = operationKey,
+        )
         val pathsOwned = all.filter { it.installed && it.tree == tree.toString() }
             .flatMap { it.files }.map { it.path.lowercase(Locale.ROOT) }.toSet()
         val duplicatePaths = report.files.map { it.path.lowercase(Locale.ROOT) }
@@ -65,14 +88,23 @@ class InstallManager(private val context: Context) {
         save(all)
 
         val recorded = mutableListOf<InstalledFile>()
+        val totalBytes = report.files.sumOf { it.size }
+        var completedBytes = 0L
         try {
-            report.files.forEach { file ->
+            report.files.forEachIndexed { index, file ->
+                progress.checkpoint()
+                progress.update("Preparing ${file.path}", 5 + index * 90 / report.files.size, "${index + 1}/${report.files.size} files")
                 val target = findPath(context, tree, file.path)
                 val backup = target?.let {
                     val backupFile = File(backupRoot, "$id-${UUID.randomUUID()}.bak")
                     try {
                         context.contentResolver.openInputStream(it)?.use { input ->
-                            backupFile.outputStream().use { output -> input.copyTo(output, BUFFER_SIZE) }
+                            backupFile.outputStream().use { output ->
+                                copyWithProgress(input, output, progress) { copied ->
+                                    reportInstallProgress(progress, file, index, report.files.size, completedBytes, totalBytes, copied,
+                                        "Backing up ${file.path}")
+                                }
+                            }
                         } ?: error("Cannot back up ${file.path}")
                     } catch (error: Exception) {
                         backupFile.delete()
@@ -86,16 +118,24 @@ class InstallManager(private val context: Context) {
                 val destination = target ?: createPath(context, tree, file.path)
                 try {
                     context.contentResolver.openOutputStream(destination, "wt")?.use { output ->
-                        file.copyTo(context, output)
+                        file.copyTo(context, output, progress) { copied ->
+                            reportInstallProgress(progress, file, index, report.files.size, completedBytes, totalBytes, copied,
+                                "Installing ${file.path}")
+                        }
                     } ?: error("Cannot write ${file.path}")
                 } catch (error: Exception) {
                     restorePath(context, tree, record, enabled = true)
                     throw error
                 }
+                completedBytes = Math.addExact(completedBytes, file.size)
+                progress.update("Installed ${file.path}", 5 + (index + 1) * 90 / report.files.size,
+                    "${index + 1}/${report.files.size} files")
                 logEvent("Installed file ${file.path}.")
                 log("Installed ${file.path}${if (backup == null) " (new file)" else " (original backed up)"}")
             }
-            val installed = mod.copy(files = recorded.toList())
+            val installed = mod.copy(files = recorded.toList(), installed = true)
+            replaceMod(all, id, installed)
+            progress.update("Installation complete", 100, "${recorded.size} files installed")
             logEvent("Installed ${installed.name} (${installed.files.size} files).")
             return installed
         } catch (error: Exception) {
@@ -125,7 +165,7 @@ class InstallManager(private val context: Context) {
         }
     }
 
-    fun uninstall(id: String) {
+    fun uninstall(id: String, progress: OperationProgress = NoOperationProgress) {
         val all = all().toMutableList()
         val mod = all.firstOrNull { it.id == id } ?: error("Installed mod not found.")
         require(mod.installed) { "This mod is already uninstalled." }
@@ -134,14 +174,19 @@ class InstallManager(private val context: Context) {
         require(mod.files.none { it.path.lowercase(Locale.ROOT) in shared }) {
             "A file is shared with another installed mod. Ownership is ambiguous; no files were changed."
         }
-        mod.files.asReversed().forEach { restorePath(context, Uri.parse(mod.tree), it, mod.enabled) }
+        mod.files.asReversed().forEachIndexed { index, file ->
+            progress.checkpoint()
+            restorePath(context, Uri.parse(mod.tree), file, mod.enabled, progress)
+            progress.update("Restored ${file.path}", 5 + (index + 1) * 90 / mod.files.size,
+                "${index + 1}/${mod.files.size} files")
+        }
         val index = all.indexOfFirst { it.id == id }
         all[index] = mod.copy(installed = false, enabled = false)
         save(all)
         logEvent("Uninstalled ${mod.name} and restored its original files.")
     }
 
-    fun setEnabled(id: String, enabled: Boolean) {
+    fun setEnabled(id: String, enabled: Boolean, progress: OperationProgress = NoOperationProgress) {
         val all = all().toMutableList()
         val index = all.indexOfFirst { it.id == id }
         require(index >= 0) { "Installed mod not found." }
@@ -151,7 +196,8 @@ class InstallManager(private val context: Context) {
         val tree = Uri.parse(mod.tree)
         val moved = mutableListOf<Pair<String, Uri>>()
         try {
-            mod.files.forEach { file ->
+            mod.files.forEachIndexed { index, file ->
+                progress.checkpoint()
                 val currentPath = if (mod.enabled) file.path else "${file.path}.gtsam-disabled"
                 val targetPath = if (enabled) file.path else "${file.path}.gtsam-disabled"
                 val current = findPath(context, tree, currentPath) ?: error("Cannot locate $currentPath")
@@ -161,6 +207,8 @@ class InstallManager(private val context: Context) {
                 val renamed = DocumentsContract.renameDocument(context.contentResolver, current, targetPath.substringAfterLast('/'))
                     ?: error("This storage provider does not support safe rename for ${file.path}")
                 moved += targetPath to renamed
+                progress.update("${if (enabled) "Enabled" else "Disabled"} ${file.path}",
+                    5 + (index + 1) * 90 / mod.files.size, "${index + 1}/${mod.files.size} files")
             }
         } catch (error: Exception) {
             moved.asReversed().forEach { (targetPath, uri) ->
@@ -174,18 +222,22 @@ class InstallManager(private val context: Context) {
         logEvent("${if (enabled) "Enabled" else "Disabled"} ${mod.name}.")
     }
 
-    fun restoreBackup(id: String) {
+    fun restoreBackup(id: String, progress: OperationProgress = NoOperationProgress) {
         val mod = all().firstOrNull { it.id == id } ?: error("Backup record not found.")
         require(!mod.installed) { "Uninstall this mod before restoring its backup." }
         require(mod.files.any { it.backup != null }) { "This mod has no original-file backup." }
-        mod.files.forEach { file ->
-            val backup = file.backup ?: return@forEach
+        val backups = mod.files.filter { it.backup != null }
+        backups.forEachIndexed { index, file ->
+            progress.checkpoint()
+            val backup = requireNotNull(file.backup)
             val backupFile = File(backup)
             require(backupFile.isFile) { "Backup file is missing for ${file.path}." }
             val target = createPath(context, Uri.parse(mod.tree), file.path)
             context.contentResolver.openOutputStream(target, "wt")?.use { output ->
-                backupFile.inputStream().use { input -> input.copyTo(output, BUFFER_SIZE) }
+                backupFile.inputStream().use { input -> copyWithProgress(input, output, progress) }
             } ?: error("Cannot restore ${file.path}")
+            progress.update("Restored ${file.path}", 5 + (index + 1) * 90 / backups.size,
+                "${index + 1}/${backups.size} files")
         }
         logEvent("Restored the original-file backup for ${mod.name}.")
     }
@@ -195,7 +247,13 @@ class InstallManager(private val context: Context) {
 
     fun recordEvent(message: String) = logEvent(message)
 
-    private fun restorePath(context: Context, tree: Uri, file: InstalledFile, enabled: Boolean) {
+    private fun restorePath(
+        context: Context,
+        tree: Uri,
+        file: InstalledFile,
+        enabled: Boolean,
+        progress: OperationProgress = NoOperationProgress,
+    ) {
         val currentPath = if (enabled) file.path else "${file.path}.gtsam-disabled"
         val existing = findPath(context, tree, currentPath)
         if (file.backup == null) {
@@ -210,11 +268,15 @@ class InstallManager(private val context: Context) {
         require(backupFile.isFile) { "Backup is missing for ${file.path}; refusing to remove its installed file." }
         if (!enabled) {
             val original = findPath(context, tree, file.path)
-            require(original == null || sameContent(context, original, backupFile)) {
+            require(original == null || sameContent(context, original, backupFile, progress)) {
                 "Cannot restore ${file.path}; another file now occupies its original path."
             }
             if (original != null) {
-                existing?.let { DocumentsContract.deleteDocument(context.contentResolver, it) }
+                existing?.let {
+                    check(DocumentsContract.deleteDocument(context.contentResolver, it)) {
+                        "Could not remove the disabled copy of ${file.path}."
+                    }
+                }
                 return
             }
         }
@@ -222,7 +284,7 @@ class InstallManager(private val context: Context) {
         else createPath(context, tree, file.path)
         target.let { uri ->
             context.contentResolver.openOutputStream(uri, "wt")?.use { output ->
-                backupFile.inputStream().use { input -> input.copyTo(output, BUFFER_SIZE) }
+                backupFile.inputStream().use { input -> copyWithProgress(input, output, progress) }
             } ?: error("Cannot restore ${file.path}")
         }
         if (!enabled) existing?.let {
@@ -232,13 +294,14 @@ class InstallManager(private val context: Context) {
         }
     }
 
-    private fun sameContent(context: Context, uri: Uri, backup: File): Boolean {
+    private fun sameContent(context: Context, uri: Uri, backup: File, progress: OperationProgress): Boolean {
         val input = context.contentResolver.openInputStream(uri) ?: return false
         input.use { current ->
             backup.inputStream().use { saved ->
                 val a = ByteArray(BUFFER_SIZE)
                 val b = ByteArray(BUFFER_SIZE)
                 while (true) {
+                    progress.checkpoint()
                     val readA = current.read(a)
                     val readB = saved.read(b)
                     if (readA != readB) return false
@@ -247,6 +310,25 @@ class InstallManager(private val context: Context) {
                 }
             }
         }
+    }
+
+    private fun reportInstallProgress(
+        progress: OperationProgress,
+        file: ModFile,
+        fileIndex: Int,
+        fileCount: Int,
+        completedBytes: Long,
+        totalBytes: Long,
+        copiedBytes: Long,
+        stage: String,
+    ) {
+        val withinFile = if (file.size > 0) copiedBytes.coerceAtMost(file.size) else 0L
+        val fraction = if (totalBytes > 0) {
+            ((completedBytes + withinFile) * 90 / totalBytes).toInt()
+        } else {
+            fileIndex * 90 / fileCount
+        }
+        progress.update(stage, 5 + fraction, file.path)
     }
 
     private fun replaceMod(all: MutableList<InstalledMod>, id: String, mod: InstalledMod) {
@@ -264,6 +346,7 @@ class InstallManager(private val context: Context) {
             }
             array.put(JSONObject().put("id", mod.id).put("name", mod.name).put("tree", mod.tree)
                 .put("installedAt", mod.installedAt).put("enabled", mod.enabled).put("installed", mod.installed)
+                .put("operationKey", mod.operationKey ?: "")
                 .put("files", files))
         }
         check(preferences.edit().putString("records", array.toString()).commit()) { "Cannot persist installed-mod ownership." }

@@ -1,6 +1,9 @@
 package com.mido.gtasa.modmanager
 
 import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -16,13 +19,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -31,15 +38,17 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,11 +59,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.flowOf
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import java.text.DateFormat
 import java.util.Date
+import java.util.UUID
 
 private enum class Page(val icon: String) {
     DASHBOARD("⌂"), INSTALL("+"), SCANNER("◉"), INSTALLED("▤"), OBB("▣"), BACKUPS("↻"), SETTINGS("⚙")
@@ -71,22 +81,129 @@ class MainActivity : ComponentActivity() {
             var arabic by remember { mutableStateOf(preferences.getBoolean("arabic", false)) }
             var dark by remember { mutableStateOf(preferences.getBoolean("dark", true)) }
             var page by remember { mutableStateOf(Page.DASHBOARD) }
-            var busy by remember { mutableStateOf(false) }
             var status by remember { mutableStateOf("") }
             var modFile by rememberSaveable { mutableStateOf<Uri?>(null) }
             var modTree by rememberSaveable { mutableStateOf<Uri?>(null) }
             var installTarget by rememberSaveable { mutableStateOf<Uri?>(null) }
             var report by remember { mutableStateOf<CompatibilityReport?>(null) }
+            var renameRulesText by rememberSaveable { mutableStateOf("") }
+            var installCategory by rememberSaveable { mutableStateOf("ALL") }
             var obbMain by rememberSaveable { mutableStateOf<Uri?>(null) }
             var obbPatch by rememberSaveable { mutableStateOf<Uri?>(null) }
             var obbModFile by rememberSaveable { mutableStateOf<Uri?>(null) }
             var obbModTree by rememberSaveable { mutableStateOf<Uri?>(null) }
             var obbOutput by rememberSaveable { mutableStateOf<Uri?>(null) }
             var newFilesTarget by remember { mutableStateOf("patch") }
+            var obbTextureVariant by rememberSaveable { mutableStateOf("") }
             var obbPreview by remember { mutableStateOf<ArchivePreview?>(null) }
             var installed by remember { mutableStateOf(installManager.all()) }
             var confirmation by remember { mutableStateOf<ConfirmDialog?>(null) }
-            val scope = rememberCoroutineScope()
+            var pendingOperation by remember { mutableStateOf<OperationRequest?>(null) }
+            val workManager = remember { WorkManager.getInstance(this@MainActivity) }
+            var activeOperationId by rememberSaveable {
+                mutableStateOf(getSharedPreferences("operation_control", MODE_PRIVATE).getString("active_id", "").orEmpty())
+            }
+            var handledOperationId by rememberSaveable { mutableStateOf("") }
+            val operationFlow = remember(activeOperationId) {
+                val id = runCatching { UUID.fromString(activeOperationId) }.getOrNull()
+                if (id == null) flowOf(null) else workManager.getWorkInfoByIdFlow(id)
+            }
+            val operationInfo by operationFlow.collectAsState(initial = null)
+            val requestNotificationPermission = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission(),
+            ) {
+                val request = pendingOperation
+                pendingOperation = null
+                if (request != null) {
+                    activeOperationId = enqueueOperation(this@MainActivity, request).toString()
+                    handledOperationId = ""
+                    status = tr(arabic, "بدأت العملية بالخلفية.", "Background operation started.")
+                }
+            }
+
+            fun submitOperation(request: OperationRequest) {
+                if (operationInfo?.state in setOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED)) {
+                    status = tr(arabic, "توجد عملية تعمل بالفعل.", "An operation is already running.")
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    pendingOperation = request
+                    requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    return
+                }
+                activeOperationId = enqueueOperation(this@MainActivity, request).toString()
+                handledOperationId = ""
+                status = tr(arabic, "أُضيفت العملية إلى قائمة الخلفية.", "Operation queued in background.")
+            }
+
+            LaunchedEffect(operationInfo?.id, operationInfo?.state) {
+                val info = operationInfo ?: return@LaunchedEffect
+                if (info.state !in setOf(WorkInfo.State.SUCCEEDED, WorkInfo.State.FAILED, WorkInfo.State.CANCELLED) ||
+                    handledOperationId == info.id.toString()
+                ) return@LaunchedEffect
+                handledOperationId = info.id.toString()
+                val operationType = info.outputData.getString("operation_type")
+                    ?: getSharedPreferences("operation_control", MODE_PRIVATE)
+                        .getString("type:${info.id}", null)
+                if (info.state == WorkInfo.State.FAILED) {
+                    status = "${tr(arabic, "فشلت العملية", "Operation failed")}: " +
+                        (info.outputData.getString("error") ?: tr(arabic, "خطأ غير معروف", "Unknown error"))
+                    return@LaunchedEffect
+                }
+                if (info.state == WorkInfo.State.CANCELLED) {
+                    status = tr(arabic, "أُلغيت العملية.", "Operation was cancelled.")
+                    return@LaunchedEffect
+                }
+                when (operationType) {
+                    OperationType.SCAN.name -> {
+                        report = ReportStore.read(this@MainActivity, info.id.toString())
+                        installCategory = when (report?.installMethod) {
+                            InstallMethod.CLEO -> FileInstallKind.CLEO.name
+                            InstallMethod.AML_NATIVE -> FileInstallKind.AML_NATIVE.name
+                            InstallMethod.MOD_LOADER -> FileInstallKind.MOD_LOADER.name
+                            InstallMethod.OBB_ASSETS -> FileInstallKind.OBB_ASSET.name
+                            else -> report?.let { installCategoryOptions(it).singleOrNull() }.orEmpty()
+                        }
+                        status = tr(arabic, "اكتمل تقدير التوافق. النتيجة ليست ضمانًا للتشغيل.", "Compatibility estimate complete; it is not a guarantee.")
+                    }
+                    OperationType.INSTALL.name -> {
+                        installed = installManager.all()
+                        status = tr(arabic, "اكتمل التثبيت مع تسجيل النسخ الاحتياطية.", "Install complete; backups and ownership recorded.")
+                    }
+                    OperationType.OBB_PREVIEW.name -> {
+                        obbPreview = PreviewStore.read(this@MainActivity, info.id.toString())
+                        status = if (obbPreview == null) {
+                            tr(arabic,
+                                "انتهى التحليل لكن تعذر تحميل المعاينة. أعد الفحص أو تحقق من مساحة التطبيق.",
+                                "Analysis finished, but the preview could not be loaded. Run it again or check app storage.")
+                        } else {
+                            tr(arabic, "اكتمل تحليل OBB. راجع المعاينة ثم تابع إلى إنشاء الملفات.", "OBB analysis complete. Review the preview, then continue to build.")
+                        }
+                    }
+                    OperationType.OBB_MERGE.name -> {
+                        obbPreview = PreviewStore.read(this@MainActivity, info.id.toString())
+                        val result = readObbOperationResult(this@MainActivity, info.id.toString())
+                        status = if (result == null) tr(arabic,
+                            "انتهى العامل دون تفاصيل الملفات. تحقق من مجلد الإخراج المحدد.", "The worker finished without output details. Check the selected output folder.")
+                        else "Verified: ${result.optString("mainName")} and ${result.optString("patchName")}. " +
+                            result.optJSONArray("warnings")?.let { warnings ->
+                                (0 until warnings.length()).joinToString(" ") { warnings.optString(it) }
+                            }.orEmpty()
+                    }
+                    OperationType.UNINSTALL.name -> {
+                        installed = installManager.all()
+                        status = tr(arabic, "تمت إزالة المود واستعادة ملفاته.", "Mod uninstalled and files restored.")
+                    }
+                    OperationType.RESTORE_BACKUP.name ->
+                        status = tr(arabic, "تمت استعادة النسخة الاحتياطية.", "Backup restored.")
+                    OperationType.TOGGLE.name -> {
+                        installed = installManager.all()
+                        status = tr(arabic, "تم تحديث حالة المود.", "Mod state updated.")
+                    }
+                }
+            }
 
             fun persistPermission(uri: Uri?) {
                 if (uri == null) return
@@ -137,22 +254,6 @@ class MainActivity : ComponentActivity() {
                 if (uri != null) { persistPermission(uri); obbOutput = uri }
             }
 
-            fun <T> runTask(label: String, work: suspend () -> T, success: (T) -> Unit) {
-                if (busy) return
-                scope.launch {
-                    busy = true
-                    status = label
-                    try {
-                        val result = work()
-                        success(result)
-                    } catch (error: Exception) {
-                        status = "${tr(arabic, "فشلت العملية", "Operation failed")}: ${error.message ?: error.javaClass.simpleName}"
-                    } finally {
-                        busy = false
-                    }
-                }
-            }
-
             val source = when {
                 modTree != null -> ModSource(modTree!!, true)
                 modFile != null -> ModSource(modFile!!, false)
@@ -198,13 +299,20 @@ class MainActivity : ComponentActivity() {
                         ) {
                             Text(strings, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.height(10.dp))
-                            if (busy) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    CircularProgressIndicator(modifier = Modifier.width(22.dp).height(22.dp), strokeWidth = 2.dp)
-                                    Text(status.ifBlank { tr(arabic, "جارٍ التنفيذ...", "Working...") })
-                                }
-                                Spacer(Modifier.height(12.dp))
-                            } else if (status.isNotBlank()) {
+                            operationInfo?.let { info ->
+                                OperationProgressCard(
+                                    arabic,
+                                    info,
+                                    onPause = { pauseOperation(this@MainActivity, info) },
+                                    onResume = { resumeOperation(this@MainActivity, info) },
+                                    onDismiss = {
+                                        getSharedPreferences("operation_control", MODE_PRIVATE).edit().remove("active_id").apply()
+                                        activeOperationId = ""
+                                        handledOperationId = ""
+                                    },
+                                )
+                            }
+                            if (status.isNotBlank()) {
                                 Text(status, color = MaterialTheme.colorScheme.secondary)
                                 Spacer(Modifier.height(8.dp))
                             }
@@ -217,49 +325,56 @@ class MainActivity : ComponentActivity() {
                                     onAnalyze = {
                                         val selected = source
                                         if (selected == null) status = tr(arabic, "اختر ملف ZIP أو مجلد مود أولًا.", "Choose a ZIP or mod folder first.")
-                                        else runTask(tr(arabic, "جارٍ فحص ملفات المود...", "Scanning mod files..."),
-                                            { withContext(Dispatchers.IO) { analyze(selected) } }, {
-                                                report = it
-                                                status = tr(arabic, "اكتمل تقدير التوافق.", "Estimated compatibility analysis complete.")
-                                            })
+                                        else submitOperation(OperationRequest(OperationType.SCAN, source = selected))
                                     },
                                 )
                                 Page.INSTALL -> InstallPage(
-                                    arabic, modFile, modTree, installTarget, report,
+                                    arabic, modFile, modTree, installTarget, report, installCategory, renameRulesText,
                                     onPickFile = { chooseFile.launch(arrayOf("*/*")) },
                                     onPickFolder = { chooseFolder.launch(null) },
                                     onPickTarget = { chooseInstallTarget.launch(null) },
+                                    onCategory = { installCategory = it },
+                                    onRenameRules = { renameRulesText = it },
+                                    onOpenObb = {
+                                        val selected = source
+                                        if (selected != null) {
+                                            if (selected.isTree) {
+                                                obbModTree = selected.uri
+                                                obbModFile = null
+                                            } else {
+                                                obbModFile = selected.uri
+                                                obbModTree = null
+                                            }
+                                            obbPreview = null
+                                            page = Page.OBB
+                                        }
+                                    },
                                     onAnalyze = {
                                         val selected = source
                                         if (selected == null) status = tr(arabic, "اختر ملف ZIP أو مجلد مود أولًا.", "Choose a ZIP or mod folder first.")
-                                        else runTask(tr(arabic, "جارٍ فحص ملفات المود...", "Scanning mod files..."),
-                                            { withContext(Dispatchers.IO) { analyze(selected) } }, {
-                                                report = it
-                                                status = tr(arabic, "اكتمل تقدير التوافق.", "Estimated compatibility analysis complete.")
-                                            })
+                                        else submitOperation(OperationRequest(OperationType.SCAN, source = selected))
                                     },
                                     onInstall = {
                                         val currentReport = report
+                                        val selected = source
                                         val target = installTarget
-                                        if (currentReport == null || target == null) status = tr(
-                                            arabic, "افحص المود واختر مجلد التثبيت أولًا.", "Analyze the mod and select a destination folder first.",
+                                        if (currentReport == null || selected == null || target == null) status = tr(
+                                            arabic, "افحص المود واختر مجلد الوجهة أولًا.", "Analyze the mod and select a destination folder first.",
                                         ) else confirmation = ConfirmDialog(
                                             tr(arabic, "تأكيد التثبيت", "Confirm installation"),
                                             tr(arabic,
-                                                "سيُنسخ ${currentReport.files.size} ملفًا إلى المجلد المختار. ستُنسخ الملفات الموجودة احتياطيًا أولًا. تابع فقط بعد مراجعة تقدير التوافق.",
-                                                "${currentReport.files.size} files will be copied to the selected folder. Existing files are backed up first. Continue only after reviewing the estimated compatibility.",
+                                                "الطريقة المكتشفة: ${currentReport.installMethod}. ستُنسخ ملفات المجموعة المحددة إلى الوجهة المختارة، مع نسخ الملفات الموجودة احتياطيًا. ستستمر العملية بالخلفية عند مغادرة الشاشة.",
+                                                "Detected method: ${currentReport.installMethod}. Files in the selected group will be copied to the chosen destination with existing files backed up first. Work continues in the background.",
                                             ),
                                             tr(arabic, "تثبيت", "Install"),
                                         ) {
-                                            runTask(tr(arabic, "جارٍ نسخ الملفات وإنشاء النسخ الاحتياطية...", "Copying files and creating backups..."),
-                                                {
-                                                    withContext(Dispatchers.IO) {
-                                                        installManager.install(currentReport, target) { }
-                                                    }
-                                                }, {
-                                                    installed = installManager.all()
-                                                    status = tr(arabic, "اكتمل التثبيت وتم تسجيل ملكية الملفات.", "Installed; file ownership and backups were recorded.")
-                                                })
+                                            submitOperation(OperationRequest(
+                                                type = OperationType.INSTALL,
+                                                source = selected,
+                                                target = target,
+                                                renameRules = renameRulesText,
+                                                installCategory = installCategory,
+                                            ))
                                         }
                                     },
                                 )
@@ -270,21 +385,13 @@ class MainActivity : ComponentActivity() {
                                     onAnalyze = {
                                         val selected = source
                                         if (selected == null) status = tr(arabic, "اختر ملف ZIP أو مجلدًا لتحليله.", "Choose a ZIP or folder to analyze.")
-                                        else runTask(tr(arabic, "جارٍ فحص بنية الملفات...", "Inspecting file structure..."),
-                                            { withContext(Dispatchers.IO) { analyze(selected) } }, {
-                                                report = it
-                                                status = tr(arabic, "النتيجة تقديرية وليست ضمانًا للتشغيل.", "This estimate is not a guarantee of runtime compatibility.")
-                                            })
+                                        else submitOperation(OperationRequest(OperationType.SCAN, source = selected))
                                     },
                                 )
                                 Page.INSTALLED -> InstalledPage(
                                     arabic, installed.filter { it.installed },
                                     onToggle = { mod, enabled ->
-                                        runTask(tr(arabic, "جارٍ تحديث حالة المود...", "Updating mod state..."),
-                                            { withContext(Dispatchers.IO) { installManager.setEnabled(mod.id, enabled) } }, {
-                                                installed = installManager.all()
-                                                status = tr(arabic, "تم تحديث الحالة.", "Mod state updated.")
-                                            })
+                                        submitOperation(OperationRequest(OperationType.TOGGLE, modId = mod.id, enabled = enabled))
                                     },
                                     onUninstall = { mod -> confirmation = ConfirmDialog(
                                         tr(arabic, "إزالة المود", "Uninstall mod"),
@@ -293,34 +400,39 @@ class MainActivity : ComponentActivity() {
                                             "Original files will be restored from backups where available. Backup copies are retained.",
                                         ), tr(arabic, "إزالة", "Uninstall"),
                                     ) {
-                                        runTask(tr(arabic, "جارٍ استعادة الملفات...", "Restoring files..."),
-                                            { withContext(Dispatchers.IO) { installManager.uninstall(mod.id) } }, {
-                                                installed = installManager.all()
-                                                status = tr(arabic, "تمت الإزالة واستعادة الملفات الأصلية.", "Uninstalled and restored original files.")
-                                            })
+                                        submitOperation(OperationRequest(OperationType.UNINSTALL, modId = mod.id))
                                     } },
                                 )
                                 Page.OBB -> ObbPage(
                                     arabic, obbMain, obbPatch, obbModFile, obbModTree, obbOutput,
-                                    newFilesTarget, obbPreview,
+                                    newFilesTarget, obbPreview, renameRulesText, obbTextureVariant,
                                     onMain = { chooseMain.launch(arrayOf("*/*")) },
                                     onPatch = { choosePatch.launch(arrayOf("*/*")) },
                                     onModFile = { chooseObbModFile.launch(arrayOf("*/*")) },
                                     onModFolder = { chooseObbModTree.launch(null) },
                                     onOutput = { chooseObbOutput.launch(null) },
-                                    onTarget = { newFilesTarget = it },
+                                    onTarget = { newFilesTarget = it; obbPreview = null },
+                                    onRenameRules = { renameRulesText = it; obbPreview = null },
+                                    onTextureVariant = { obbTextureVariant = it; obbPreview = null },
                                     onPreview = {
-                                        val inputs = obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget)
-                                        if (inputs == null) status = tr(arabic, "اختر main.obb وpatch.obb والمود ومجلد الإخراج.", "Select main.obb, patch.obb, a mod, and an output folder.")
-                                        else runTask(tr(arabic, "جارٍ تحليل الأرشيفات...", "Analyzing archives..."),
-                                            { withContext(Dispatchers.IO) { ObbMerger.preview(this@MainActivity, inputs) } }, {
-                                                obbPreview = it
-                                                status = tr(arabic, "اكتمل التحليل. راجع المسارات قبل الدمج.", "Analysis complete. Review paths before merging.")
-                                            })
+                                        if (obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget) == null) status = tr(
+                                            arabic, "اختر main.obb وpatch.obb والمود ومجلد الإخراج.", "Select main.obb, patch.obb, a mod, and an output folder.",
+                                        ) else {
+                                            obbPreview = null
+                                            submitOperation(OperationRequest(
+                                                type = OperationType.OBB_PREVIEW,
+                                                source = obbMod,
+                                                main = obbMain,
+                                                patch = obbPatch,
+                                                output = obbOutput,
+                                                newFilesTarget = newFilesTarget,
+                                                renameRules = renameRulesText,
+                                                textureVariant = obbTextureVariant,
+                                            ))
+                                        }
                                     },
                                     onMerge = {
-                                        val inputs = obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget)
-                                        if (inputs == null || obbPreview == null) status = tr(arabic, "حلّل التغييرات أولًا ثم راجع المعاينة.", "Analyze and review the changes first.")
+                                        if (obbInputs(obbMain, obbPatch, obbMod, obbOutput, newFilesTarget) == null || obbPreview == null) status = tr(arabic, "حلّل التغييرات أولًا ثم راجع المعاينة.", "Analyze and review the changes first.")
                                         else confirmation = ConfirmDialog(
                                             tr(arabic, "إنشاء نسخ OBB", "Create OBB copies"),
                                             tr(arabic,
@@ -328,21 +440,16 @@ class MainActivity : ComponentActivity() {
                                                 "Two new files will be created in the output folder. Sources remain untouched. Archives are recompressed; in-game compatibility is not guaranteed.",
                                             ), tr(arabic, "إنشاء", "Create"),
                                         ) {
-                                            runTask(tr(arabic, "جارٍ إنشاء الأرشيفات والتحقق منها...", "Writing and verifying archives..."),
-                                                { withContext(Dispatchers.IO) { ObbMerger.merge(this@MainActivity, inputs) } }, { result ->
-                                                    obbPreview = result.preview
-                                                        installManager.recordEvent(
-                                                            "Created ${result.mainName} and ${result.patchName}; " +
-                                                                "${result.preview.replaceMain} main replacements, " +
-                                                                "${result.preview.replacePatch} patch replacements, " +
-                                                                "${result.preview.additions} additions." +
-                                                                if (result.warnings.isEmpty()) "" else " Warnings: ${result.warnings.joinToString()}",
-                                                        )
-                                                    status = tr(arabic,
-                                                        "تم التحقق من الناتج: ${result.mainName} و${result.patchName}.",
-                                                        "Verified outputs: ${result.mainName} and ${result.patchName}.",
-                                                        ) + if (result.warnings.isEmpty()) "" else " ${result.warnings.joinToString()}"
-                                                })
+                                            submitOperation(OperationRequest(
+                                                type = OperationType.OBB_MERGE,
+                                                source = obbMod,
+                                                main = obbMain,
+                                                patch = obbPatch,
+                                                output = obbOutput,
+                                                newFilesTarget = newFilesTarget,
+                                                renameRules = renameRulesText,
+                                                textureVariant = obbTextureVariant,
+                                            ))
                                         }
                                     },
                                 )
@@ -355,10 +462,7 @@ class MainActivity : ComponentActivity() {
                                             "Saved originals will overwrite files currently at their original paths. Continue only if this is intended.",
                                         ), tr(arabic, "استعادة", "Restore"),
                                     ) {
-                                        runTask(tr(arabic, "جارٍ استعادة النسخة...", "Restoring backup..."),
-                                            { withContext(Dispatchers.IO) { installManager.restoreBackup(mod.id) } }, {
-                                                status = tr(arabic, "تمت الاستعادة. بقيت النسخة الاحتياطية محفوظة.", "Restored. The backup copy was retained.")
-                                            })
+                                        submitOperation(OperationRequest(OperationType.RESTORE_BACKUP, modId = mod.id))
                                     } },
                                 )
                                 Page.SETTINGS -> SettingsPage(arabic, dark, onDarkChange = {
@@ -392,10 +496,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun analyze(source: ModSource): CompatibilityReport {
-        val ownedPaths = installManager.all().filter { it.installed }.flatMap { it.files }.map { it.path }.toSet()
-        return ModAnalyzer.analyze(this, source, ownedPaths)
-    }
 }
 
 private data class ConfirmDialog(
@@ -410,6 +510,26 @@ private fun obbInputs(
 ): ObbInputs? = if (main != null && patch != null && mod != null && output != null) {
     ObbInputs(main, patch, mod, output, target)
 } else null
+
+private fun installCategoryOptions(report: CompatibilityReport): List<String> =
+    report.files.map { ModDetector.classifyFile(it).name }.distinct()
+
+private fun installCategoryLabel(category: String, arabic: Boolean): String = when (category) {
+    FileInstallKind.CLEO.name -> tr(arabic, "CLEO", "CLEO")
+    FileInstallKind.AML_NATIVE.name -> tr(arabic, "AML / إضافات أصلية", "AML / native")
+    FileInstallKind.MOD_LOADER.name -> tr(arabic, "Mod Loader", "Mod Loader")
+    FileInstallKind.OBB_ASSET.name -> tr(arabic, "أصول OBB", "OBB assets")
+    else -> tr(arabic, "أخرى", "Other")
+}
+
+private fun installMethodLabel(method: InstallMethod, arabic: Boolean): String = when (method) {
+    InstallMethod.CLEO -> "CLEO"
+    InstallMethod.AML_NATIVE -> "AML / ${tr(arabic, "ملفات أصلية", "native files")}"
+    InstallMethod.MOD_LOADER -> "Mod Loader"
+    InstallMethod.OBB_ASSETS -> tr(arabic, "أصول OBB", "OBB assets")
+    InstallMethod.MIXED -> tr(arabic, "مختلط — اختر مجموعة", "Mixed — choose a group")
+    InstallMethod.UNKNOWN -> tr(arabic, "غير معروف — تحقق يدويًا", "Unknown — review manually")
+}
 
 private fun tr(arabic: Boolean, ar: String, en: String): String = if (arabic) ar else en
 
@@ -477,9 +597,52 @@ private fun Dashboard(
 }
 
 @Composable
+private fun OperationProgressCard(
+    arabic: Boolean,
+    info: WorkInfo,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val active = info.state in setOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED)
+    val percent = when (info.state) {
+        WorkInfo.State.SUCCEEDED -> 100
+        else -> info.progress.getInt("percent", 0).coerceIn(0, 100)
+    }
+    val paused = info.progress.getBoolean("paused", false)
+    val stage = info.progress.getString("stage")
+        ?: if (info.state == WorkInfo.State.ENQUEUED) tr(arabic, "في قائمة الانتظار", "Queued") else info.state.name
+    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                Text(tr(arabic, "عملية خلفية", "Background operation"), fontWeight = FontWeight.Bold)
+                Text("$percent%", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+            }
+            LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+            Text("${if (paused) tr(arabic, "متوقف مؤقتًا", "Paused") else stage}" +
+                info.progress.getString("detail")?.takeIf(String::isNotBlank)?.let { " · $it" }.orEmpty(),
+                style = MaterialTheme.typography.bodySmall)
+            Text(
+                tr(arabic, "يمكن مغادرة التطبيق؛ ستبقى العملية محفوظة وتظهر هنا عند العودة.",
+                    "You can leave the app; the operation continues and its progress appears here when you return."),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (active && !paused) OutlinedButton(onClick = onPause) { Text(tr(arabic, "إيقاف مؤقت", "Pause")) }
+                if (active && paused) Button(onClick = onResume) { Text(tr(arabic, "استئناف", "Resume")) }
+                if (!active) TextButton(onClick = onDismiss) { Text(tr(arabic, "إخفاء", "Dismiss")) }
+            }
+        }
+    }
+}
+
+@Composable
 private fun InstallPage(
     arabic: Boolean, file: Uri?, folder: Uri?, target: Uri?, report: CompatibilityReport?,
+    installCategory: String, renameRules: String,
     onPickFile: () -> Unit, onPickFolder: () -> Unit, onPickTarget: () -> Unit,
+    onCategory: (String) -> Unit, onRenameRules: (String) -> Unit,
+    onOpenObb: () -> Unit,
     onAnalyze: () -> Unit, onInstall: () -> Unit,
 ) {
     Text(tr(arabic, "اختر مجلدًا أو أرشيف ZIP. تُحفظ المسارات النسبية في مجلد تختاره عبر SAF؛ لا يملك التطبيق صلاحية تجاوز قيود Android/data.",
@@ -490,18 +653,65 @@ private fun InstallPage(
         OutlinedButton(onClick = onPickFile, modifier = Modifier.weight(1f)) { Text(tr(arabic, "ملف ZIP", "ZIP file")) }
     }
     Text(selectionLabel(arabic, folder ?: file), style = MaterialTheme.typography.bodySmall)
-    OutlinedButton(onClick = onPickTarget, modifier = Modifier.fillMaxWidth()) { Text(tr(arabic, "اختيار مجلد التثبيت / Mod Loader", "Choose install / Mod Loader folder")) }
+    val targetLabel = when (installCategory) {
+        FileInstallKind.CLEO.name -> tr(arabic, "مجلد CLEO scripts", "CLEO scripts folder")
+        FileInstallKind.AML_NATIVE.name -> tr(arabic, "مجلد AML", "AML folder")
+        FileInstallKind.MOD_LOADER.name -> tr(arabic, "مجلد Mod Loader", "Mod Loader folder")
+        FileInstallKind.OBB_ASSET.name -> tr(arabic, "مجلد ملفات اللعبة أو Mod Loader", "Game assets or Mod Loader folder")
+        else -> tr(arabic, "مجلد التثبيت", "Install folder")
+    }
+    OutlinedButton(onClick = onPickTarget, modifier = Modifier.fillMaxWidth()) { Text("${tr(arabic, "اختيار", "Choose")} $targetLabel") }
     Text("${tr(arabic, "الوجهة", "Destination")}: ${selectionLabel(arabic, target)}", style = MaterialTheme.typography.bodySmall)
     Button(onClick = onAnalyze, enabled = file != null || folder != null, modifier = Modifier.fillMaxWidth()) {
         Text(tr(arabic, "تحليل قبل التثبيت", "Analyze before installing"))
     }
-    report?.let { RiskCard(it, arabic) }
-    Button(onClick = onInstall, enabled = report != null && target != null, modifier = Modifier.fillMaxWidth()) {
-        Text(tr(arabic, "تثبيت مع نسخة احتياطية", "Install with backup"))
+    report?.let {
+        RiskCard(it, arabic)
+        val options = installCategoryOptions(it)
+        if (options.size > 1) {
+            Text(tr(arabic, "مجموعة الملفات المراد تثبيتها", "File group to install"), fontWeight = FontWeight.Bold)
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                options.forEach { option ->
+                    val selected = installCategory == option
+                    if (selected) Button(onClick = { onCategory(option) }, modifier = Modifier.padding(end = 6.dp)) {
+                        Text(installCategoryLabel(option, arabic))
+                    } else OutlinedButton(onClick = { onCategory(option) }, modifier = Modifier.padding(end = 6.dp)) {
+                        Text(installCategoryLabel(option, arabic))
+                    }
+                }
+            }
+        } else Text("${tr(arabic, "طريقة التثبيت المكتشفة", "Detected install method")}: ${installMethodLabel(it.installMethod, arabic)}")
+    }
+    OutlinedTextField(
+        value = renameRules,
+        onValueChange = onRenameRules,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(tr(arabic, "قواعد إعادة تسمية اختيارية", "Optional rename rules")) },
+        supportingText = {
+            Text(tr(arabic, "سطر لكل قاعدة: المسار/القديم.dff -> المسار/الجديد.dff. اتركه فارغًا للمسارات الأصلية.",
+                "One mapping per line: old/path.dff -> new/path.dff. Leave blank to keep original paths."))
+        },
+        minLines = 2,
+        maxLines = 4,
+    )
+    val selectedCategory = report?.let { installCategoryOptions(it).firstOrNull { option -> option == installCategory } }
+    if (report != null && selectedCategory == null) {
+        Text(tr(arabic, "اختر مجموعة ملفات قبل المتابعة؛ لا تخلط طرق تثبيت مختلفة تلقائيًا.",
+            "Choose a file group before continuing; different install methods are not combined automatically."),
+            color = MaterialTheme.colorScheme.error)
+    }
+    if (selectedCategory == FileInstallKind.OBB_ASSET.name) {
+        Button(onClick = onOpenObb, enabled = report != null, modifier = Modifier.fillMaxWidth()) {
+            Text(tr(arabic, "متابعة إلى مدير OBB", "Continue in OBB Manager"))
+        }
+    } else {
+        Button(onClick = onInstall, enabled = report != null && selectedCategory != null && target != null, modifier = Modifier.fillMaxWidth()) {
+            Text(tr(arabic, "تثبيت مع نسخة احتياطية", "Install with backup"))
+        }
     }
     NoteCard(arabic, tr(arabic,
-        "لا تُعدّل الملفات الأصلية المحمية ولا تُفسّر ملفات IMG أو ملفات البيانات داخليًا. استخدم وجهة مناسبة لطريقة المود، مثل مجلد Mod Loader أو AML الذي أعدّه المستخدم.",
-        "This copies files and preserves their relative paths; it does not rewrite protected game files or parse IMG/data internals. Choose a destination that matches the mod's method (for example, a user-configured Mod Loader / AML folder)."))
+        "يصنّف التطبيق CLEO وAML وMod Loader وأصول OBB من أسماء الملفات والمجلدات. اختر الوجهة المناسبة يدويًا. لا تُرسل سكربتات CLEO إلى OBB.",
+        "Detection uses file extensions and folder names to separate CLEO, AML, Mod Loader, and OBB assets. Choose the matching destination manually; CLEO scripts should not be put into an OBB."))
 }
 
 @Composable
@@ -538,6 +748,8 @@ private fun RiskCard(report: CompatibilityReport, arabic: Boolean) {
                 RiskLevel.RED -> tr(arabic, "مخاطر مرتفعة", "High Risk")
             }}", color = color, fontWeight = FontWeight.Bold)
             Text("${report.files.size} ${tr(arabic, "ملفًا", "files")} · ${formatBytes(report.totalBytes)}")
+            Text("${tr(arabic, "طريقة التثبيت المقترحة", "Detected install method")}: ${installMethodLabel(report.installMethod, arabic)}")
+            report.architectureEvidence.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
             report.detectedMethods.forEach { (method, count) -> Text("• $method ($count)") }
             if (report.findings.isEmpty()) Text(tr(arabic,
                 "لم تُكتشف مشاكل ضمن الفحوص المتاحة. هذا لا يضمن التوافق أو يمنع الأعطال.",
@@ -589,12 +801,18 @@ private fun InstalledPage(
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun ObbPage(
     arabic: Boolean, main: Uri?, patch: Uri?, modFile: Uri?, modTree: Uri?, output: Uri?,
-    newFilesTarget: String, preview: ArchivePreview?,
+    newFilesTarget: String, preview: ArchivePreview?, renameRules: String, textureVariant: String,
+    onRenameRules: (String) -> Unit, onTextureVariant: (String) -> Unit,
     onMain: () -> Unit, onPatch: () -> Unit, onModFile: () -> Unit, onModFolder: () -> Unit,
     onOutput: () -> Unit, onTarget: (String) -> Unit, onPreview: () -> Unit, onMerge: () -> Unit,
 ) {
+    val previewRequester = remember { BringIntoViewRequester() }
+    LaunchedEffect(preview) {
+        if (preview != null) previewRequester.bringIntoView()
+    }
     Text(tr(arabic, "ينشئ أرشيفات جديدة ويتحقق من سلامة ZIP والمسارات المكررة. لا يلمس ملفات OBB الأصلية. إعادة الضغط قد لا تكون متوافقة مع تنسيق اللعبة.",
         "Creates new archives and verifies ZIP integrity and duplicate paths. Source OBBs are untouched. Recompression may not match the game's expected archive format."))
     SelectionButton(arabic, "1. main.obb", main, onMain)
@@ -611,16 +829,66 @@ private fun ObbPage(
         Spacer(Modifier.width(8.dp))
         OutlinedButton(onClick = { onTarget("main") }) { Text("${if (newFilesTarget == "main") "✓ " else ""}main.obb") }
     }
+    Text(tr(arabic, "صيغة اسم ملف نسيج بديلة", "Optional texture filename variant"),
+        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        listOf("" to "None", "ETC" to "ETC", "PVR" to "PVR", "DXT" to "DXT").forEach { (value, label) ->
+            if (textureVariant == value) Button(onClick = { onTextureVariant(value) }) { Text(label) }
+            else OutlinedButton(onClick = { onTextureVariant(value) }) { Text(label) }
+        }
+    }
+    Text(
+        tr(arabic,
+            "يغيّر هذا الخيار الاسم فقط: filename.rename.dat ← filename.etc.dat / filename.pvr.dat / filename.dxt.dat. لا يحوّل بيانات النسيج ولا يكتشف دعم CPU/GPU؛ اختره فقط إذا كانت بيانات المود مشفّرة مسبقًا للصيغة المستهدفة.",
+            "This changes the filename only: filename.rename.dat → filename.etc.dat / filename.pvr.dat / filename.dxt.dat. It does not convert texture data or detect CPU/GPU support; use only when the mod already contains data encoded for that target format."),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error,
+    )
+    OutlinedTextField(
+        value = renameRules,
+        onValueChange = onRenameRules,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(tr(arabic, "إعادة تسمية المسارات (اختياري)", "Optional path renames")) },
+        supportingText = {
+            Text(tr(arabic, "سطر لكل قاعدة: المسار/القديم.dat -> المسار/الجديد.dat. مثال: texdb/file.rename.dat -> texdb/file.pvr.dat.",
+                "One mapping per line: path/old.dat -> path/new.dat. Example: texdb/file.rename.dat -> texdb/file.pvr.dat."))
+        },
+        minLines = 2,
+        maxLines = 4,
+    )
     Button(onClick = onPreview, modifier = Modifier.fillMaxWidth()) { Text(tr(arabic, "فحص ومعاينة التغييرات", "Analyze and preview changes")) }
     preview?.let { value ->
         var visibleChanges by remember(value.changes.size) { mutableStateOf(40) }
-        Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        Card(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                .bringIntoViewRequester(previewRequester),
+        ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(tr(arabic, "معاينة OBB", "OBB preview"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text("main: ${value.mainEntries} · patch: ${value.patchEntries} · mod: ${value.modFiles}")
                 Text("${tr(arabic, "استبدالات main", "main replacements")}: ${value.replaceMain}")
                 Text("${tr(arabic, "استبدالات patch", "patch replacements")}: ${value.replacePatch}")
                 Text("${tr(arabic, "إضافات", "Additions")}: ${value.additions} → $newFilesTarget.obb")
+                Text(
+                    "${tr(arabic, "مجلد إخراج الملفات الجديدة", "Output folder for generated files")}: " +
+                        selectionLabel(arabic, output),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Button(onClick = onMerge, enabled = output != null, modifier = Modifier.fillMaxWidth()) {
+                    Text(tr(arabic, "متابعة وإنشاء ملفات OBB", "Continue and build OBB files"))
+                }
+                if (output == null) {
+                    Text(
+                        tr(arabic, "اختر مجلد الإخراج أعلاه للمتابعة.", "Select an output folder above to continue."),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (value.excludedFiles.isNotEmpty()) {
+                    Text(tr(arabic, "لن تدخل هذه الملفات إلى OBB (مسار تثبيت مختلف):", "Excluded from OBB (use their detected install route):"),
+                        fontWeight = FontWeight.Bold)
+                    value.excludedFiles.take(30).forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
+                    if (value.excludedFiles.size > 30) Text("+ ${value.excludedFiles.size - 30}")
+                }
                 value.changes.take(visibleChanges).forEach { change ->
                     val action = when {
                         change.additionTarget != null -> tr(arabic, "إضافة إلى ${change.additionTarget}", "Add to ${change.additionTarget}")
@@ -628,6 +896,7 @@ private fun ObbPage(
                         change.replaceMain -> tr(arabic, "استبدال في main", "Replace in main")
                         else -> tr(arabic, "استبدال في patch", "Replace in patch")
                     }
+
                     Text("• $action: ${change.path}", style = MaterialTheme.typography.bodySmall)
                 }
                 if (visibleChanges < value.changes.size) {
@@ -637,7 +906,6 @@ private fun ObbPage(
                 }
             }
         }
-        Button(onClick = onMerge, modifier = Modifier.fillMaxWidth()) { Text(tr(arabic, "إنشاء ملفات OBB الجديدة", "Build new OBB files")) }
     }
 }
 
@@ -696,16 +964,3 @@ private fun NoteCard(arabic: Boolean, text: String) {
 
 private fun selectionLabel(arabic: Boolean, uri: Uri?): String =
     uri?.lastPathSegment?.substringAfterLast('/') ?: tr(arabic, "غير محدد", "Not selected")
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes < 1024) return "$bytes B"
-    val units = listOf("KB", "MB", "GB", "TB")
-    var value = bytes.toDouble()
-    var unit = units.first()
-    for (next in units) {
-        value /= 1024.0
-        unit = next
-        if (value < 1024 || next == units.last()) break
-    }
-    return "%.1f %s".format(value, unit)
-}
